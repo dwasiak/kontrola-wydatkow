@@ -25,17 +25,16 @@ SQL Server Express, analiza w aplikacji i w Power BI Desktop.
 - ODBC Driver 17 (lub 18) for SQL Server
 - Python 3.11+
 
-## Instalacja
-
-```powershell
-cd <folder z repozytorium>
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-```
-
 ## Uruchomienie
 
 Dwuklik na `Uruchom_Kontrola_wydatkow.bat` (otworzy http://localhost:8501).
+Plik uzywa tego samego srodowiska Python co P123
+(`...\Interacive Brokers API\.venv`), ktore ma juz Streamlit, pandas, SQLAlchemy
+i pyodbc. Jesli czegos brakuje:
+
+```powershell
+"C:\Users\User\OneDrive\Programing\Python\Interacive Brokers API\.venv\Scripts\python.exe" -m pip install -r requirements.txt
+```
 
 Przy pierwszym uruchomieniu aplikacja sama:
 1. zaklada baze `KontrolaWydatkow` (jesli nie istnieje),
