@@ -1,0 +1,6 @@
+"Auftragskonto";"Buchungstag";"Valutadatum";"Buchungstext";"Verwendungszweck";"Glaeubiger ID";"Mandatsreferenz";"Kundenreferenz (End-to-End)";"Sammlerreferenz";"Lastschrift Ursprungsbetrag";"Auslagenersatz Ruecklastschrift";"Beguenstigter/Zahlungspflichtiger";"Kontonummer/IBAN";"BIC (SWIFT-Code)";"Betrag";"Waehrung";"Info"
+"DE11700510030000000001";"03.11.26";"03.11.26";"KARTENZAHLUNG";"2026-11-02T10:00 Debitk.2 2029-12 ";"";"";"111";"";"";"";"REWE SAGT DANKE. 1//Moosburg/DE";"DE53700202700015820760";"HYVEDEMMXXX";"-45,10";"EUR";"Umsatz gebucht"
+"DE11700510030000000001";"04.11.26";"04.11.26";"FOLGELASTSCHRIFT";"Beitrag November ";"DE00ZZZ01";"M1";"";"";"";"";"Müller Versicherung AG";"DE00100000000000000001";"TESTDEFF";"-1.234,56";"EUR";"Umsatz gebucht"
+"DE11700510030000000001";"05.11.26";"05.11.26";"GUTSCHRIFT UEBERWEISUNG";"Transfer ";"";"";"";"";"";"";"Broker Ltd";"DE00100000000000000002";"TESTDEFF";"12000,00";"EUR";"Umsatz gebucht"
+"DE11700510030000000001";"05.11.26";"05.11.26";"GUTSCHRIFT UEBERWEISUNG";"Transfer ";"";"";"";"";"";"";"Broker Ltd";"DE00100000000000000002";"TESTDEFF";"12000,00";"EUR";"Umsatz gebucht"
+"DE11700510030000000001";"06.11.26";"";"SONSTIGER EINZUG";"EC 123 061126 ";"";"";"";"";"";"";"";"0000000000";"0";"-20,44";"EUR";"Umsatz vorgemerkt"

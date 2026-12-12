@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# wyciagi bankowe i eksporty z danymi osobowymi nie trafiaja do repozytorium
+*.csv
+*.CSV
+!tests/fixtures/*.csv
+wyciagi/
+*.pbix
+
+.DS_Store
+Thumbs.db
+*.log
