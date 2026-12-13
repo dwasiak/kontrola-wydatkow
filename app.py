@@ -374,6 +374,32 @@ def suggested_keyword(name, max_words: int = 3) -> str:
     return " ".join(words[:max_words])
 
 
+def render_add_category_form(engine, key: str, expanded: bool = False) -> None:
+    """Formularz dodawania kategorii (uzywany na kilku stronach)."""
+    cats = repo.list_categories(engine)
+    groups_list = sorted(cats.category_group.unique())
+    with st.expander("Dodaj kategorie", expanded=expanded):
+        with st.form(f"add_category_{key}", clear_on_submit=True):
+            c1, c2, c3, c4 = st.columns([3, 2, 2, 1])
+            name = c1.text_input("Nazwa kategorii")
+            group = c2.selectbox("Grupa", ["(nowa grupa = nazwa)"] + groups_list)
+            kind = c3.selectbox("Rodzaj", list(repo.CATEGORY_KINDS))
+            order = c4.number_input("Kolejnosc", value=100, step=10)
+            new_group = st.text_input("Albo wpisz nazwe nowej grupy (opcjonalnie)")
+            submitted = st.form_submit_button("Dodaj kategorie", type="primary")
+        if submitted:
+            chosen_group = new_group.strip() or ("" if group.startswith("(") else group)
+            try:
+                repo.add_category(engine, name, chosen_group, kind, int(order))
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                st.session_state["category_added_msg"] = f"Dodano kategorie '{name.strip()}'."
+                st.rerun()
+    if msg := st.session_state.pop("category_added_msg", None):
+        st.success(msg)
+
+
 def page_uncategorized():
     engine = engine_or_stop()
     st.title("Nieskategoryzowane")
@@ -384,6 +410,7 @@ def page_uncategorized():
         return
     if msg := st.session_state.pop("rule_saved_msg", None):
         st.success(msg)
+    render_add_category_form(engine, "uncategorized")
 
     groups = (
         data.assign(
@@ -565,6 +592,8 @@ def render_rule_builder(engine, group: pd.Series, key: str) -> None:
 def page_rules():
     engine = engine_or_stop()
     st.title("Reguly i kategorie")
+    cats, by_id, by_name, active_names = category_maps(engine)
+    render_add_category_form(engine, "rules")
     cats, by_id, by_name, active_names = category_maps(engine)
     tab_rules, tab_cats = st.tabs(["Reguly", "Kategorie"])
 
