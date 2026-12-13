@@ -92,3 +92,25 @@ def test_rule_without_conditions_is_rejected(test_engine):
     cats = repo.list_categories(test_engine)
     with pytest.raises(ValueError):
         repo.add_rule(test_engine, name="pusta", category_id=int(cats.category_id.iloc[0]), amount_sign="-")
+
+
+def test_settings_are_remembered(test_engine):
+    assert repo.get_setting(test_engine, "x", {"a": 1}) == {"a": 1}
+    repo.set_setting(test_engine, "x", {"iban": True, "opis": False})
+    repo.set_setting(test_engine, "x", {"iban": False, "opis": True})
+    assert repo.get_setting(test_engine, "x") == {"iban": False, "opis": True}
+
+
+def test_add_category_and_rule_from_uncategorized(test_engine, sample_bytes):
+    import pytest
+
+    _import(test_engine, sample_bytes)
+    cat_id = repo.add_category(test_engine, "Broker", "", "przychod")
+    with pytest.raises(ValueError):
+        repo.add_category(test_engine, "Broker", "", "przychod")
+    repo.add_rule(test_engine, name="Broker", category_id=cat_id, priority=5, is_active=True,
+                  counterparty_ibans="DE00100000000000000002", amount_sign="+", amount_min=12000, amount_max=12000)
+    repo.recategorize(test_engine)
+    df = repo.transactions_frame(test_engine)
+    assert (df.category == "Broker").sum() == 2
+    assert repo.list_categories(test_engine).set_index("name").loc["Broker", "category_group"] == "Broker"

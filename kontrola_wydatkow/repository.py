@@ -320,3 +320,60 @@ def list_imports(engine: Engine) -> pd.DataFrame:
         "ON a.account_id = i.account_id ORDER BY i.import_id DESC",
         engine,
     )
+
+
+# --- ustawienia aplikacji -----------------------------------------------------
+
+
+def get_setting(engine: Engine, key: str, default=None):
+    """Zwraca zapisana wartosc (JSON) albo ``default``."""
+    import json
+
+    with engine.connect() as conn:
+        value = conn.execute(
+            sa.text("SELECT setting_value FROM dbo.app_setting WHERE setting_key = :k"), {"k": key}
+        ).scalar()
+    if value is None:
+        return default
+    try:
+        return json.loads(value)
+    except ValueError:
+        return default
+
+
+def set_setting(engine: Engine, key: str, value) -> None:
+    import json
+
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "MERGE dbo.app_setting WITH (HOLDLOCK) AS t "
+                "USING (SELECT :k AS setting_key, :v AS setting_value) AS s "
+                "ON t.setting_key = s.setting_key "
+                "WHEN MATCHED THEN UPDATE SET setting_value = s.setting_value, updated_at = SYSDATETIME() "
+                "WHEN NOT MATCHED THEN INSERT (setting_key, setting_value) VALUES (s.setting_key, s.setting_value);"
+            ),
+            {"k": key, "v": json.dumps(value, ensure_ascii=False)},
+        )
+
+
+def add_category(engine: Engine, name: str, category_group: str, kind: str, sort_order: int = 100) -> int:
+    """Dodaje kategorie i zwraca jej ID. Rzuca ValueError, gdy nazwa jest pusta lub zajeta."""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("Podaj nazwe kategorii")
+    if kind not in CATEGORY_KINDS:
+        raise ValueError(f"Nieznany rodzaj kategorii: {kind}")
+    with engine.begin() as conn:
+        exists = conn.execute(sa.text("SELECT 1 FROM dbo.category WHERE name = :n"), {"n": name}).scalar()
+        if exists:
+            raise ValueError(f"Kategoria '{name}' juz istnieje")
+        return int(
+            conn.execute(
+                sa.text(
+                    "INSERT INTO dbo.category (name, category_group, kind, sort_order) "
+                    "OUTPUT INSERTED.category_id VALUES (:n, :g, :k, :s)"
+                ),
+                {"n": name, "g": (category_group or "").strip() or name, "k": kind, "s": sort_order},
+            ).scalar_one()
+        )

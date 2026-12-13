@@ -365,13 +365,13 @@ def page_transactions():
         st.rerun()
 
 
-def suggested_keyword(name: str | None) -> str:
-    """Pierwsza czesc nazwy kontrahenta (przed '/' i numerem terminala)."""
-    if not name:
+def suggested_keyword(name, max_words: int = 3) -> str:
+    """Pierwsza czesc tekstu (przed '/'), bez slow z cyframi (numery terminali, daty)."""
+    if not isinstance(name, str) or not name:
         return ""
     head = name.split("/")[0].strip()
     words = [w for w in head.split() if not any(ch.isdigit() for ch in w)]
-    return " ".join(words[:3]) or head
+    return " ".join(words[:max_words])
 
 
 def page_uncategorized():
@@ -382,7 +382,8 @@ def page_uncategorized():
     if data.empty:
         st.success("Wszystkie transakcje maja kategorie.")
         return
-    _, _, by_name, active_names = category_maps(engine)
+    if msg := st.session_state.pop("rule_saved_msg", None):
+        st.success(msg)
 
     groups = (
         data.assign(
@@ -395,16 +396,18 @@ def page_uncategorized():
             Suma=("amount", "sum"),
             Ostatnia=("booking_date", "max"),
             Opis=("purpose", "first"),
+            Min=("amount", lambda a: a.abs().min()),
+            Max=("amount", lambda a: a.abs().max()),
         )
         .reset_index()
         .sort_values(["Liczba", "Suma"], ascending=[False, True])
     )
     st.caption(
         f"{len(data)} transakcji bez kategorii w {len(groups)} grupach. "
-        "Zaznacz wiersz, aby utworzyc dla niego regule."
+        "Zaznacz wiersz (pole po lewej), aby ponizej utworzyc dla niego regule i w razie potrzeby nowa kategorie."
     )
     selection = st.dataframe(
-        groups.rename(
+        groups.drop(columns=["Min", "Max"]).rename(
             columns={"counterparty_name": "Kontrahent", "counterparty_iban": "IBAN", "booking_text": "Typ"}
         ),
         hide_index=True,
@@ -422,67 +425,140 @@ def page_uncategorized():
         return
     group = groups.iloc[rows[0]]
 
-    st.subheader("Nowa regula")
-    key = f"g{rows[0]}"
-    modes = {
-        "Slowo w nazwie kontrahenta": "counterparty_keywords",
-        "IBAN kontrahenta": "counterparty_ibans",
-        "Slowo w opisie": "purpose_keywords",
-        "Slowo w nazwie lub opisie": "any_text_keywords",
+    st.subheader("Nowa regula dla zaznaczonej grupy")
+    render_rule_builder(engine, group, f"g{rows[0]}")
+
+
+NEW_CATEGORY = "+ Nowa kategoria..."
+COPY_SETTINGS_KEY = "uncategorized.copy_fields"
+# pole -> (etykieta checkboxa, domyslnie zaznaczone)
+COPY_FIELDS = {
+    "counterparty": ("Kontrahent", True),
+    "iban": ("IBAN kontrahenta", False),
+    "booking_text": ("Typ operacji", False),
+    "purpose": ("Opis", False),
+    "sign": ("Znak kwoty", False),
+    "amount": ("Zakres kwoty", False),
+}
+
+
+def _save_copy_fields(engine) -> None:
+    repo.set_setting(
+        engine,
+        COPY_SETTINGS_KEY,
+        {field: bool(st.session_state.get(f"copy_{field}")) for field in COPY_FIELDS},
+    )
+
+
+def render_rule_builder(engine, group: pd.Series, key: str) -> None:
+    """Formularz reguly z checkboxami wyboru kopiowanych pol (stan zapamietywany w bazie)."""
+    cats, _, by_name, active_names = category_maps(engine)
+
+    saved = repo.get_setting(engine, COPY_SETTINGS_KEY, {}) or {}
+    for field, (_, default) in COPY_FIELDS.items():
+        st.session_state.setdefault(f"copy_{field}", bool(saved.get(field, default)))
+
+    left, right = st.columns([1, 2])
+    with left:
+        st.markdown("**Kopiuj do reguly**")
+        st.caption("Wybor jest zapamietywany.")
+        for field, (label, _) in COPY_FIELDS.items():
+            st.checkbox(label, key=f"copy_{field}", on_change=_save_copy_fields, args=(engine,))
+
+    is_expense = group.Suma < 0
+    sources = {
+        "counterparty": suggested_keyword(group.counterparty_name),
+        "iban": group.counterparty_iban,
+        "booking_text": group.booking_text or "",
+        "purpose": suggested_keyword(group.Opis, max_words=4),
     }
-    c1, c2 = st.columns(2)
-    with c1:
-        category = st.selectbox("Kategoria", active_names, key=f"cat_{key}")
-        mode = st.radio(
-            "Dopasowanie",
-            list(modes),
-            key=f"mode_{key}",
-            help="Przy platnosciach karta IBAN nalezy do operatora platnosci (wspolny dla wielu sklepow), "
-            "wiec lepiej dopasowac po nazwie.",
+    rule: dict = {"is_active": True}
+    with right:
+        st.markdown("**Warunki** (mozesz je poprawic; kilka wartosci oddziel srednikiem)")
+        if st.session_state["copy_counterparty"]:
+            rule["counterparty_keywords"] = st.text_input(
+                "Slowa w nazwie kontrahenta", value=sources["counterparty"], key=f"cp_{key}"
+            )
+        if st.session_state["copy_iban"]:
+            if not sources["iban"]:
+                st.caption("Ta grupa nie ma IBAN kontrahenta.")
+            rule["counterparty_ibans"] = st.text_input("IBAN kontrahenta", value=sources["iban"], key=f"iban_{key}")
+            if (group.booking_text or "").startswith("KARTENZAHLUNG"):
+                st.caption("Uwaga: przy platnosci karta IBAN nalezy do operatora platnosci, wspolnego dla wielu sklepow.")
+        if st.session_state["copy_booking_text"]:
+            rule["booking_text_keywords"] = st.text_input(
+                "Typ operacji", value=sources["booking_text"], key=f"bt_{key}"
+            )
+        if st.session_state["copy_purpose"]:
+            rule["purpose_keywords"] = st.text_input("Slowa w opisie", value=sources["purpose"], key=f"pur_{key}")
+        if st.session_state["copy_sign"]:
+            rule["amount_sign"] = "-" if is_expense else "+"
+            st.caption(f"Znak kwoty: {'obciazenia (-)' if is_expense else 'uznania (+)'}")
+        if st.session_state["copy_amount"]:
+            a1, a2 = st.columns(2)
+            rule["amount_min"] = a1.number_input(
+                "Kwota od", value=float(group.Min), min_value=0.0, step=1.0, format="%.2f", key=f"amin_{key}"
+            )
+            rule["amount_max"] = a2.number_input(
+                "Kwota do", value=float(group.Max), min_value=0.0, step=1.0, format="%.2f", key=f"amax_{key}"
+            )
+        if not any(rule.get(f) for f in ("counterparty_keywords", "counterparty_ibans", "booking_text_keywords", "purpose_keywords")):
+            st.warning("Zaznacz i wypelnij co najmniej jedno z pol: kontrahent, IBAN, typ operacji albo opis.")
+
+        st.markdown("**Kategoria i regula**")
+        options = [NEW_CATEGORY] + active_names
+        category = st.selectbox("Kategoria", options, index=1 if active_names else 0, key=f"cat_{key}")
+        new_category = None
+        if category == NEW_CATEGORY:
+            n1, n2, n3 = st.columns(3)
+            groups_list = sorted(cats.category_group.unique())
+            new_category = {
+                "name": n1.text_input("Nazwa nowej kategorii", key=f"ncn_{key}"),
+                "category_group": n2.selectbox(
+                    "Grupa", groups_list + ["(taka jak nazwa)"], index=len(groups_list), key=f"ncg_{key}"
+                ),
+                "kind": n3.selectbox(
+                    "Rodzaj", list(repo.CATEGORY_KINDS), index=0 if is_expense else 1, key=f"nck_{key}"
+                ),
+            }
+            if new_category["category_group"] == "(taka jak nazwa)":
+                new_category["category_group"] = new_category["name"]
+        r1, r2 = st.columns([3, 1])
+        rule["name"] = r1.text_input(
+            "Nazwa reguly",
+            value=sources["counterparty"] or sources["purpose"] or sources["booking_text"],
+            key=f"name_{key}",
         )
-    with c2:
-        if modes[mode] == "counterparty_ibans":
-            default_value = group.counterparty_iban
-        elif modes[mode] == "purpose_keywords":
-            default_value = suggested_keyword(group.Opis)
-        else:
-            default_value = suggested_keyword(group.counterparty_name) or suggested_keyword(group.Opis)
-        value = st.text_input(
-            "Wartosc (kilka wartosci oddziel srednikiem)", value=default_value, key=f"val_{key}_{mode}"
-        )
-        name = st.text_input(
-            "Nazwa reguly", value=suggested_keyword(group.counterparty_name) or value, key=f"name_{key}"
-        )
-        priority = st.number_input("Priorytet (nizszy = wazniejszy)", value=100, step=10, key=f"prio_{key}")
-        sign = st.selectbox("Znak kwoty", ["dowolny", "-", "+"], key=f"sign_{key}")
-    rule = {
-        "name": name,
-        "category_id": by_name.get(category),
-        "priority": int(priority),
-        "is_active": True,
-        modes[mode]: value,
-        "amount_sign": None if sign == "dowolny" else sign,
-    }
+        rule["priority"] = int(r2.number_input("Priorytet", value=100, step=10, key=f"prio_{key}",
+                                               help="Nizszy = wazniejszy"))
+
+    rule["category_id"] = by_name.get(category, 0)
     matches = repo.preview_rule_matches(engine, rule)
     already = matches[matches.category != UNCATEGORIZED]
     st.write(
         f"Regula pasuje do **{len(matches)}** transakcji"
-        + (f", w tym {len(already)} majacych juz inna kategorie (regula o nizszym priorytecie wygrywa)." if len(already) else ".")
+        + (f", w tym {len(already)} majacych juz inna kategorie (wygrywa regula o nizszym priorytecie)." if len(already) else ".")
     )
     st.dataframe(
         matches[["booking_date", "amount", "counterparty_name", "purpose", "category"]].head(50),
         hide_index=True,
         use_container_width=True,
+        column_config={"booking_date": st.column_config.DateColumn("Data", format="DD.MM.YYYY")},
     )
-    save = st.button("Zapisz regule i przelicz kategorie", type="primary", disabled=matches.empty)
-    if save:
+    if st.button("Zapisz regule i przelicz kategorie", type="primary", disabled=matches.empty, key=f"save_{key}"):
         try:
+            if new_category is not None:
+                rule["category_id"] = repo.add_category(engine, **new_category)
             repo.add_rule(engine, **rule)
         except ValueError as exc:
             st.error(str(exc))
             return
         stats = repo.recategorize(engine)
-        st.success(f"Zapisano regule. Bez kategorii zostalo {stats.uncategorized} transakcji.")
+        st.session_state["rule_saved_msg"] = (
+            f"Zapisano regule '{rule['name']}'"
+            + (f" i kategorie '{new_category['name']}'" if new_category else "")
+            + f". Bez kategorii zostalo {stats.uncategorized} transakcji."
+        )
         st.rerun()
 
 
