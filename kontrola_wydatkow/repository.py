@@ -377,3 +377,30 @@ def add_category(engine: Engine, name: str, category_group: str, kind: str, sort
                 {"n": name, "g": (category_group or "").strip() or name, "k": kind, "s": sort_order},
             ).scalar_one()
         )
+
+
+def count_transactions_by_rules(engine: Engine, rule_ids: list[int]) -> int:
+    if not rule_ids:
+        return 0
+    with engine.connect() as conn:
+        return int(
+            conn.execute(
+                sa.text("SELECT COUNT(*) FROM dbo.bank_transaction WHERE rule_id IN :ids").bindparams(
+                    sa.bindparam("ids", expanding=True)
+                ),
+                {"ids": [int(r) for r in rule_ids]},
+            ).scalar()
+        )
+
+
+def delete_rules(engine: Engine, rule_ids: list[int]) -> int:
+    """Usuwa reguly; transakcje traca powiazanie (ON DELETE SET NULL) do czasu przeliczenia."""
+    if not rule_ids:
+        return 0
+    with engine.begin() as conn:
+        return conn.execute(
+            sa.text("DELETE FROM dbo.category_rule WHERE rule_id IN :ids").bindparams(
+                sa.bindparam("ids", expanding=True)
+            ),
+            {"ids": [int(r) for r in rule_ids]},
+        ).rowcount

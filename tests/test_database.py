@@ -114,3 +114,15 @@ def test_add_category_and_rule_from_uncategorized(test_engine, sample_bytes):
     df = repo.transactions_frame(test_engine)
     assert (df.category == "Broker").sum() == 2
     assert repo.list_categories(test_engine).set_index("name").loc["Broker", "category_group"] == "Broker"
+
+
+def test_delete_rules_recategorizes(test_engine, sample_bytes):
+    _import(test_engine, sample_bytes)
+    rules = repo.list_rules(test_engine)
+    supermarket = int(rules.loc[rules.name == "Supermarkety", "rule_id"].iloc[0])
+    assert repo.count_transactions_by_rules(test_engine, [supermarket]) == 1
+    assert repo.delete_rules(test_engine, [supermarket]) == 1
+    repo.recategorize(test_engine)
+    df = repo.transactions_frame(test_engine)
+    assert df[df.counterparty_name.str.startswith("REWE", na=False)].category.iloc[0] == "Nieskategoryzowane"
+    assert supermarket not in repo.list_rules(test_engine).rule_id.tolist()

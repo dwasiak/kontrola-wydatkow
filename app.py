@@ -635,20 +635,50 @@ def page_rules():
                 "notes": st.column_config.TextColumn("Notatki"),
             },
         )
+        kept = set(edited.rule_id.dropna().astype(int))
+        deleted = [int(r) for r in rules.rule_id if int(r) not in kept]
+        if deleted:
+            st.warning(
+                f"Usunieto z tabeli {len(deleted)} regul(y): "
+                + ", ".join(rules.set_index("rule_id").loc[deleted, "name"])
+                + ". Kliknij **Zapisz**, aby usunac je z bazy."
+            )
         if st.button("Zapisz reguly i przelicz kategorie", type="primary"):
             to_save = edited.assign(category_id=edited.category.map(by_name)).drop(columns=["category"])
-            kept = set(to_save.rule_id.dropna().astype(int))
-            deleted = [int(r) for r in rules.rule_id if int(r) not in kept]
             try:
                 repo.save_rules(engine, to_save, deleted)
             except ValueError as exc:
                 st.error(str(exc))
             else:
                 stats = repo.recategorize(engine)
-                st.success(
-                    f"Zapisano. Zmieniono kategorie {stats.changed} transakcji; "
-                    f"bez kategorii: {stats.uncategorized} z {stats.total}."
+                st.session_state["rules_msg"] = (
+                    f"Zapisano{f' (usunieto {len(deleted)} regul)' if deleted else ''}. "
+                    f"Zmieniono kategorie {stats.changed} transakcji; bez kategorii: {stats.uncategorized} z {stats.total}."
                 )
+                st.session_state.pop("rules_editor", None)
+                st.rerun()
+        if msg := st.session_state.pop("rules_msg", None):
+            st.success(msg)
+
+        st.divider()
+        st.subheader("Usun reguly")
+        labels = {int(r.rule_id): f"{r.rule_id}: {r.name} -> {r.category}" for r in rules.itertuples()}
+        to_delete = st.multiselect("Reguly do usuniecia", list(labels), format_func=labels.get, key="rules_to_delete")
+        if to_delete:
+            affected = repo.count_transactions_by_rules(engine, to_delete)
+            st.write(
+                f"Te reguly kategoryzuja teraz **{affected}** transakcji. Po usunieciu zostana one "
+                "skategoryzowane innymi regulami albo trafia do Nieskategoryzowanych."
+            )
+            if st.button(f"Usun {len(to_delete)} regul(e) i przelicz kategorie", type="primary", key="delete_rules_btn"):
+                repo.delete_rules(engine, to_delete)
+                stats = repo.recategorize(engine)
+                st.session_state["rules_msg"] = (
+                    f"Usunieto {len(to_delete)} regul(e). Bez kategorii: {stats.uncategorized} z {stats.total}."
+                )
+                st.session_state.pop("rules_to_delete", None)
+                st.session_state.pop("rules_editor", None)
+                st.rerun()
 
         st.divider()
         st.subheader("Sprawdz regule")
