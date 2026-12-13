@@ -431,8 +431,9 @@ def page_uncategorized():
     )
     st.caption(
         f"{len(data)} transakcji bez kategorii w {len(groups)} grupach. "
-        "Zaznacz wiersz (pole po lewej), aby ponizej utworzyc dla niego regule i w razie potrzeby nowa kategorie."
+        "Kliknij pole na poczatku wiersza, aby otworzyc okno nowej reguly (mozna w nim tez dodac kategorie)."
     )
+    table_key = f"unc_table_{st.session_state.get('unc_table_ver', 0)}"
     selection = st.dataframe(
         groups.drop(columns=["Min", "Max"]).rename(
             columns={"counterparty_name": "Kontrahent", "counterparty_iban": "IBAN", "booking_text": "Typ"}
@@ -442,6 +443,7 @@ def page_uncategorized():
         height=420,
         on_select="rerun",
         selection_mode="single-row",
+        key=table_key,
         column_config={
             "Suma": st.column_config.NumberColumn(format="%.2f"),
             "Ostatnia": st.column_config.DateColumn(format="DD.MM.YYYY"),
@@ -449,11 +451,32 @@ def page_uncategorized():
     )
     rows = selection.selection.rows if selection else []
     if not rows:
+        st.session_state.pop("unc_dialog_opened_for", None)
         return
     group = groups.iloc[rows[0]]
+    group_key = f"g{rows[0]}_{group.counterparty_name}_{group.counterparty_iban}_{group.booking_text}"
 
-    st.subheader("Nowa regula dla zaznaczonej grupy")
-    render_rule_builder(engine, group, f"g{rows[0]}")
+    if DIALOG is None:  # starsza wersja Streamlit bez okien dialogowych
+        st.subheader("Nowa regula dla zaznaczonej grupy")
+        render_rule_builder(engine, group, f"g{rows[0]}")
+        return
+
+    reopen = st.button("Otworz okno reguly dla zaznaczonego wiersza")
+    if reopen or st.session_state.get("unc_dialog_opened_for") != group_key:
+        st.session_state["unc_dialog_opened_for"] = group_key
+        rule_dialog(engine, group, f"g{rows[0]}")
+
+
+DIALOG = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
+
+
+def _rule_dialog_body(engine, group: pd.Series, key: str) -> None:
+    title = group.counterparty_name or group.booking_text or "(bez nazwy)"
+    st.caption(f"{title} · {int(group.Liczba)} transakcji · {money(group.Suma)}")
+    render_rule_builder(engine, group, key)
+
+
+rule_dialog = DIALOG("Nowa regula", width="large")(_rule_dialog_body) if DIALOG else None
 
 
 NEW_CATEGORY = "+ Nowa kategoria..."
@@ -586,6 +609,8 @@ def render_rule_builder(engine, group: pd.Series, key: str) -> None:
             + (f" i kategorie '{new_category['name']}'" if new_category else "")
             + f". Bez kategorii zostalo {stats.uncategorized} transakcji."
         )
+        st.session_state["unc_table_ver"] = st.session_state.get("unc_table_ver", 0) + 1
+        st.session_state.pop("unc_dialog_opened_for", None)
         st.rerun()
 
 
