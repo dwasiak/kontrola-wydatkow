@@ -404,3 +404,15 @@ def delete_rules(engine: Engine, rule_ids: list[int]) -> int:
             ),
             {"ids": [int(r) for r in rule_ids]},
         ).rowcount
+
+
+def rule_transaction_counts(engine: Engine) -> dict[int, int]:
+    """Liczba transakcji kategoryzowanych przez kazda regule (bez recznych kategorii)."""
+    with engine.connect() as conn:
+        rows = conn.execute(
+            sa.text(
+                "SELECT rule_id, COUNT(*) AS n FROM dbo.bank_transaction "
+                "WHERE rule_id IS NOT NULL AND manual_category_id IS NULL GROUP BY rule_id"
+            )
+        )
+        return {int(r.rule_id): int(r.n) for r in rows}

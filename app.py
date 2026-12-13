@@ -614,10 +614,166 @@ def render_rule_builder(engine, group: pd.Series, key: str) -> None:
         st.rerun()
 
 
+RULE_VIEW_COLUMNS = [
+    "rule_id", "priority", "is_active", "name", "category", "transactions", "counterparty_ibans",
+    "counterparty_keywords", "purpose_keywords", "any_text_keywords", "booking_text_keywords", "amount_sign",
+    "amount_min", "amount_max", "notes",
+]
+RULE_COLUMN_CONFIG = {
+    "rule_id": st.column_config.NumberColumn("ID"),
+    "priority": st.column_config.NumberColumn("Priorytet"),
+    "is_active": st.column_config.CheckboxColumn("Aktywna"),
+    "name": st.column_config.TextColumn("Nazwa"),
+    "category": st.column_config.TextColumn("Kategoria"),
+    "transactions": st.column_config.NumberColumn("Transakcje", help="Ile transakcji kategoryzuje teraz ta regula"),
+    "counterparty_ibans": st.column_config.TextColumn("IBAN kontrahenta"),
+    "counterparty_keywords": st.column_config.TextColumn("Slowa: kontrahent"),
+    "purpose_keywords": st.column_config.TextColumn("Slowa: opis"),
+    "any_text_keywords": st.column_config.TextColumn("Slowa: kontrahent lub opis"),
+    "booking_text_keywords": st.column_config.TextColumn("Typ operacji"),
+    "amount_sign": st.column_config.TextColumn("Znak"),
+    "amount_min": st.column_config.NumberColumn("Kwota od", format="%.2f"),
+    "amount_max": st.column_config.NumberColumn("Kwota do", format="%.2f"),
+    "notes": st.column_config.TextColumn("Notatki"),
+}
+
+
+def _text(value) -> str:
+    if value is None or (isinstance(value, float) and value != value):
+        return ""
+    return str(value)
+
+
+def _close_rules_dialog(message: str) -> None:
+    st.session_state["rules_msg"] = message
+    st.session_state["rules_table_ver"] = st.session_state.get("rules_table_ver", 0) + 1
+    st.session_state.pop("rules_dialog_for", None)
+    st.session_state.pop("rule_inline", None)
+    st.rerun()
+
+
+def _rule_edit_body(engine, rule_id: int | None) -> None:
+    """Formularz edycji (rule_id) albo dodania (None) reguly."""
+    cats, by_id, by_name, active_names = category_maps(engine)
+    rules = repo.list_rules(engine).set_index("rule_id")
+    current = rules.loc[rule_id].to_dict() if rule_id is not None and rule_id in rules.index else {}
+    if rule_id is not None and not current:
+        st.error("Ta regula juz nie istnieje.")
+        return
+    k = f"re_{rule_id or 'new'}"
+
+    n1, n2, n3 = st.columns([3, 1, 1])
+    name = n1.text_input("Nazwa reguly", value=_text(current.get("name")), key=f"{k}_name")
+    priority = n2.number_input("Priorytet", value=int(current.get("priority") or 100), step=10, key=f"{k}_prio",
+                               help="Nizszy = wazniejszy")
+    n3.write("")
+    is_active = n3.checkbox("Aktywna", value=bool(current.get("is_active", True)), key=f"{k}_active")
+
+    current_cat = by_id.get(current.get("category_id"))
+    options = [NEW_CATEGORY] + active_names
+    if current_cat and current_cat not in options:
+        options.append(current_cat)  # kategoria nieaktywna, ale nadal przypisana
+    category = st.selectbox(
+        "Kategoria", options, index=options.index(current_cat) if current_cat else (1 if active_names else 0),
+        key=f"{k}_cat",
+    )
+    new_category = None
+    if category == NEW_CATEGORY:
+        groups_list = sorted(cats.category_group.unique())
+        g1, g2, g3 = st.columns(3)
+        new_category = {
+            "name": g1.text_input("Nazwa nowej kategorii", key=f"{k}_ncn"),
+            "category_group": g2.selectbox("Grupa", groups_list + ["(taka jak nazwa)"], index=len(groups_list),
+                                           key=f"{k}_ncg"),
+            "kind": g3.selectbox("Rodzaj", list(repo.CATEGORY_KINDS), key=f"{k}_nck"),
+        }
+        if new_category["category_group"] == "(taka jak nazwa)":
+            new_category["category_group"] = new_category["name"]
+
+    st.markdown("**Warunki** (kilka wartosci oddziel srednikiem; puste pole = brak warunku)")
+    w1, w2 = st.columns(2)
+    fields = {
+        "counterparty_keywords": w1.text_input("Slowa w nazwie kontrahenta", _text(current.get("counterparty_keywords")), key=f"{k}_ck"),
+        "counterparty_ibans": w2.text_input("IBAN kontrahenta", _text(current.get("counterparty_ibans")), key=f"{k}_ib"),
+        "purpose_keywords": w1.text_input("Slowa w opisie", _text(current.get("purpose_keywords")), key=f"{k}_pk"),
+        "any_text_keywords": w2.text_input("Slowa w nazwie lub opisie", _text(current.get("any_text_keywords")), key=f"{k}_ak"),
+        "booking_text_keywords": w1.text_input("Typ operacji", _text(current.get("booking_text_keywords")), key=f"{k}_bt"),
+    }
+    sign_options = ["dowolny", "-", "+"]
+    sign = w2.selectbox("Znak kwoty", sign_options, index=sign_options.index(_text(current.get("amount_sign")) or "dowolny"),
+                        key=f"{k}_sign")
+    a1, a2 = st.columns(2)
+    amin = a1.text_input("Kwota od (bez znaku)", _text(current.get("amount_min")), key=f"{k}_amin")
+    amax = a2.text_input("Kwota do (bez znaku)", _text(current.get("amount_max")), key=f"{k}_amax")
+    notes = st.text_input("Notatki", _text(current.get("notes")), key=f"{k}_notes")
+
+    def to_amount(text: str):
+        text = text.strip().replace(" ", "").replace(",", ".")
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            st.error(f"Niepoprawna kwota: {text}")
+            return None
+
+    rule = {
+        "rule_id": rule_id,
+        "name": name,
+        "category_id": by_name.get(category, 0),
+        "priority": int(priority),
+        "is_active": is_active,
+        **fields,
+        "amount_sign": None if sign == "dowolny" else sign,
+        "amount_min": to_amount(amin),
+        "amount_max": to_amount(amax),
+        "notes": notes,
+    }
+
+    matches = repo.preview_rule_matches(engine, rule)
+    other = matches[matches.rule_id.fillna(-1).astype(int) != (rule_id or -2)]
+    st.write(
+        f"Regula pasuje do **{len(matches)}** transakcji"
+        + (f"; {len(other)} z nich ma teraz kategorie z innej reguly albo brak kategorii." if len(other) else ".")
+    )
+    with st.expander("Podglad pasujacych transakcji", expanded=False):
+        st.dataframe(
+            matches[["booking_date", "amount", "counterparty_name", "purpose", "category", "rule_name"]].head(200),
+            hide_index=True,
+            use_container_width=True,
+            column_config={"booking_date": st.column_config.DateColumn("Data", format="DD.MM.YYYY")},
+        )
+
+    b1, b2, b3 = st.columns([2, 2, 1])
+    if b1.button("Zapisz i przelicz kategorie", type="primary", key=f"{k}_save"):
+        try:
+            if new_category is not None:
+                rule["category_id"] = repo.add_category(engine, **new_category)
+            repo.save_rules(engine, pd.DataFrame([rule]))
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        stats = repo.recategorize(engine)
+        _close_rules_dialog(
+            f"Zapisano regule '{name}'"
+            + (f" i kategorie '{new_category['name']}'" if new_category else "")
+            + f". Zmieniono kategorie {stats.changed} transakcji; bez kategorii: {stats.uncategorized}."
+        )
+    if rule_id is not None:
+        confirm = b3.checkbox("Potwierdzam", key=f"{k}_confirm")
+        if b2.button("Usun regule", key=f"{k}_delete", disabled=not confirm,
+                     help="Zaznacz 'Potwierdzam', aby odblokowac"):
+            repo.delete_rules(engine, [rule_id])
+            stats = repo.recategorize(engine)
+            _close_rules_dialog(f"Usunieto regule '{name}'. Bez kategorii: {stats.uncategorized} transakcji.")
+
+
+rule_edit_dialog = DIALOG("Regula", width="large")(_rule_edit_body) if DIALOG else None
+
+
 def page_rules():
     engine = engine_or_stop()
     st.title("Reguly i kategorie")
-    cats, by_id, by_name, active_names = category_maps(engine)
     render_add_category_form(engine, "rules")
     cats, by_id, by_name, active_names = category_maps(engine)
     tab_rules, tab_cats = st.tabs(["Reguly", "Kategorie"])
@@ -629,96 +785,56 @@ def page_rules():
             "znaczenia. Wygrywa pierwsza pasujaca regula wedlug priorytetu (nizszy = wazniejszy). "
             "Kategoria ustawiona recznie przy transakcji ma pierwszenstwo przed regulami."
         )
+        if msg := st.session_state.pop("rules_msg", None):
+            st.success(msg)
         rules = repo.list_rules(engine)
         rules["category"] = rules.category_id.map(by_id)
-        view = rules[
-            ["rule_id", "priority", "is_active", "name", "category", "counterparty_ibans", "counterparty_keywords",
-             "purpose_keywords", "any_text_keywords", "booking_text_keywords", "amount_sign", "amount_min",
-             "amount_max", "notes"]
-        ]
-        edited = st.data_editor(
-            view,
-            num_rows="dynamic",
+        counts = repo.rule_transaction_counts(engine)
+        rules["transactions"] = rules.rule_id.map(counts).fillna(0).astype(int)
+
+        c1, c2 = st.columns([1, 3])
+        new_clicked = c1.button("+ Nowa regula", type="primary")
+        search = c2.text_input("Szukaj reguly", placeholder="nazwa, kategoria, slowo kluczowe, IBAN",
+                               label_visibility="collapsed")
+        shown = rules
+        if search:
+            hay = shown.drop(columns=["rule_id", "category_id"]).astype(str).agg(" ".join, axis=1).str.lower()
+            shown = shown[hay.str.contains(search.lower(), regex=False)]
+        st.caption("Kliknij pole na poczatku wiersza, aby edytowac albo usunac regule w okienku.")
+        table_key = f"rules_table_{st.session_state.get('rules_table_ver', 0)}"
+        selection = st.dataframe(
+            shown[RULE_VIEW_COLUMNS].fillna({c: "" for c in repo.RULE_TEXT_COLUMNS}),
             hide_index=True,
             use_container_width=True,
             height=560,
-            key="rules_editor",
-            column_config={
-                "rule_id": st.column_config.NumberColumn("ID", disabled=True),
-                "priority": st.column_config.NumberColumn("Priorytet", step=1, default=100),
-                "is_active": st.column_config.CheckboxColumn("Aktywna", default=True),
-                "name": st.column_config.TextColumn("Nazwa", required=True),
-                "category": st.column_config.SelectboxColumn("Kategoria", options=active_names, required=True),
-                "counterparty_ibans": st.column_config.TextColumn("IBAN kontrahenta"),
-                "counterparty_keywords": st.column_config.TextColumn("Slowa: kontrahent"),
-                "purpose_keywords": st.column_config.TextColumn("Slowa: opis"),
-                "any_text_keywords": st.column_config.TextColumn("Slowa: kontrahent lub opis"),
-                "booking_text_keywords": st.column_config.TextColumn("Typ operacji"),
-                "amount_sign": st.column_config.SelectboxColumn("Znak", options=["-", "+"]),
-                "amount_min": st.column_config.NumberColumn("Kwota od", format="%.2f"),
-                "amount_max": st.column_config.NumberColumn("Kwota do", format="%.2f"),
-                "notes": st.column_config.TextColumn("Notatki"),
-            },
+            on_select="rerun",
+            selection_mode="single-row",
+            key=table_key,
+            column_config=RULE_COLUMN_CONFIG,
         )
-        kept = set(edited.rule_id.dropna().astype(int))
-        deleted = [int(r) for r in rules.rule_id if int(r) not in kept]
-        if deleted:
-            st.warning(
-                f"Usunieto z tabeli {len(deleted)} regul(y): "
-                + ", ".join(rules.set_index("rule_id").loc[deleted, "name"])
-                + ". Kliknij **Zapisz**, aby usunac je z bazy."
-            )
-        if st.button("Zapisz reguly i przelicz kategorie", type="primary"):
-            to_save = edited.assign(category_id=edited.category.map(by_name)).drop(columns=["category"])
-            try:
-                repo.save_rules(engine, to_save, deleted)
-            except ValueError as exc:
-                st.error(str(exc))
-            else:
-                stats = repo.recategorize(engine)
-                st.session_state["rules_msg"] = (
-                    f"Zapisano{f' (usunieto {len(deleted)} regul)' if deleted else ''}. "
-                    f"Zmieniono kategorie {stats.changed} transakcji; bez kategorii: {stats.uncategorized} z {stats.total}."
-                )
-                st.session_state.pop("rules_editor", None)
-                st.rerun()
-        if msg := st.session_state.pop("rules_msg", None):
-            st.success(msg)
+        rows = selection.selection.rows if selection else []
 
-        st.divider()
-        st.subheader("Usun reguly")
-        labels = {int(r.rule_id): f"{r.rule_id}: {r.name} -> {r.category}" for r in rules.itertuples()}
-        to_delete = st.multiselect("Reguly do usuniecia", list(labels), format_func=labels.get, key="rules_to_delete")
-        if to_delete:
-            affected = repo.count_transactions_by_rules(engine, to_delete)
-            st.write(
-                f"Te reguly kategoryzuja teraz **{affected}** transakcji. Po usunieciu zostana one "
-                "skategoryzowane innymi regulami albo trafia do Nieskategoryzowanych."
-            )
-            if st.button(f"Usun {len(to_delete)} regul(e) i przelicz kategorie", type="primary", key="delete_rules_btn"):
-                repo.delete_rules(engine, to_delete)
-                stats = repo.recategorize(engine)
-                st.session_state["rules_msg"] = (
-                    f"Usunieto {len(to_delete)} regul(e). Bez kategorii: {stats.uncategorized} z {stats.total}."
-                )
-                st.session_state.pop("rules_to_delete", None)
-                st.session_state.pop("rules_editor", None)
-                st.rerun()
-
-        st.divider()
-        st.subheader("Sprawdz regule")
-        if not rules.empty:
-            chosen = st.selectbox(
-                "Regula", rules.rule_id, format_func=lambda r: f"{r}: {rules.set_index('rule_id').loc[r, 'name']}"
-            )
-            row = rules.set_index("rule_id").loc[chosen].to_dict()
-            matches = repo.preview_rule_matches(engine, row)
-            st.caption(f"Pasuje do {len(matches)} transakcji (pokazane do 500).")
-            st.dataframe(
-                matches[["booking_date", "amount", "counterparty_name", "purpose", "category", "rule_name"]],
-                hide_index=True,
-                use_container_width=True,
-            )
+        if DIALOG is None:  # starsza wersja Streamlit bez okien dialogowych
+            if new_clicked:
+                st.session_state["rule_inline"] = None
+            elif rows:
+                st.session_state["rule_inline"] = int(shown.iloc[rows[0]].rule_id)
+            if "rule_inline" in st.session_state:
+                rule_id = st.session_state["rule_inline"]
+                st.subheader("Nowa regula" if rule_id is None else "Edycja reguly")
+                _rule_edit_body(engine, rule_id)
+        elif new_clicked:
+            st.session_state["rules_dialog_for"] = "new"
+            rule_edit_dialog(engine, None)
+        elif rows:
+            rule_id = int(shown.iloc[rows[0]].rule_id)
+            if st.session_state.get("rules_dialog_for") != rule_id:
+                st.session_state["rules_dialog_for"] = rule_id
+                rule_edit_dialog(engine, rule_id)
+            if st.button("Otworz okno edycji zaznaczonej reguly"):
+                rule_edit_dialog(engine, rule_id)
+        else:
+            st.session_state.pop("rules_dialog_for", None)
 
     with tab_cats:
         st.write(
