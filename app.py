@@ -736,12 +736,20 @@ def _rule_edit_body(engine, rule_id: int | None) -> None:
         f"Regula pasuje do **{len(matches)}** transakcji"
         + (f"; {len(other)} z nich ma teraz kategorie z innej reguly albo brak kategorii." if len(other) else ".")
     )
-    with st.expander("Podglad pasujacych transakcji", expanded=False):
+    if not matches.empty:
         st.dataframe(
-            matches[["booking_date", "amount", "counterparty_name", "purpose", "category", "rule_name"]].head(200),
+            matches[["booking_date", "amount", "counterparty_name", "purpose", "category", "rule_name"]].head(500),
             hide_index=True,
             use_container_width=True,
-            column_config={"booking_date": st.column_config.DateColumn("Data", format="DD.MM.YYYY")},
+            height=300,
+            column_config={
+                "booking_date": st.column_config.DateColumn("Data", format="DD.MM.YYYY"),
+                "amount": st.column_config.NumberColumn("Kwota", format="%.2f"),
+                "counterparty_name": "Kontrahent",
+                "purpose": "Opis",
+                "category": "Obecna kategoria",
+                "rule_name": "Obecna regula",
+            },
         )
 
     b1, b2, b3 = st.columns([2, 2, 1])
@@ -760,9 +768,9 @@ def _rule_edit_body(engine, rule_id: int | None) -> None:
             + f". Zmieniono kategorie {stats.changed} transakcji; bez kategorii: {stats.uncategorized}."
         )
     if rule_id is not None:
-        confirm = b3.checkbox("Potwierdzam", key=f"{k}_confirm")
+        confirm = b3.checkbox("Potwierdzam usuniecie", key=f"{k}_confirm")
         if b2.button("Usun regule", key=f"{k}_delete", disabled=not confirm,
-                     help="Zaznacz 'Potwierdzam', aby odblokowac"):
+                     help="Zaznacz 'Potwierdzam usuniecie', aby odblokowac"):
             repo.delete_rules(engine, [rule_id])
             stats = repo.recategorize(engine)
             _close_rules_dialog(f"Usunieto regule '{name}'. Bez kategorii: {stats.uncategorized} transakcji.")
