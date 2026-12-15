@@ -523,6 +523,9 @@ def tx_table(tx: pd.DataFrame, key: str | None = None, height: int | None = None
     return st.dataframe(styled(view, ["Kwota"], _mode(tx.currency) or "EUR"), **kwargs)
 
 
+DIALOG_UNCAT_KEY = "dialog.only_uncategorized"
+
+
 def _transactions_dialog_body(engine, transaction_ids: list[int], title: str, key: str) -> None:
     """Okno grupy (lub jednej transakcji) z zakladkami Transakcje i Reguly."""
     df = repo.transactions_frame(engine)
@@ -535,14 +538,28 @@ def _transactions_dialog_body(engine, transaction_ids: list[int], title: str, ke
     tab_tx, tab_rules = st.tabs(["Transakcje", "Reguly"])
 
     with tab_tx:
-        if len(tx) > 1:
-            st.caption(
-                "Zaznacz transakcje, jesli nowa regula (zakladka Reguly) ma byc utworzona na jej podstawie, "
-                "a nie na podstawie calej grupy."
-            )
-        picked = tx_table(tx, key=f"{key}_tx", selectable=len(tx) > 1)
-        rows = picked.selection.rows if (picked is not None and len(tx) > 1) else []
-        source = tx.iloc[[rows[0]]] if rows else tx
+        if "dlg_only_uncat" not in st.session_state:
+            st.session_state["dlg_only_uncat"] = bool(repo.get_setting(engine, DIALOG_UNCAT_KEY, False))
+        only_uncat = st.toggle(
+            "Pokaz tylko bez kategorii",
+            key="dlg_only_uncat",
+            on_change=lambda: repo.set_setting(engine, DIALOG_UNCAT_KEY, bool(st.session_state["dlg_only_uncat"])),
+            help="Ustawienie jest zapamietywane.",
+        )
+        shown = tx[tx.category == UNCATEGORIZED] if only_uncat else tx
+        if shown.empty:
+            st.success("Wszystkie transakcje tej grupy maja kategorie.")
+            rows = []
+        else:
+            if len(shown) > 1:
+                st.caption(
+                    "Zaznacz transakcje, jesli nowa regula (zakladka Reguly) ma byc utworzona na jej podstawie, "
+                    "a nie na podstawie "
+                    + ("wszystkich pokazanych transakcji." if only_uncat else "calej grupy.")
+                )
+            picked = tx_table(shown, key=f"{key}_tx_{int(only_uncat)}", selectable=len(shown) > 1)
+            rows = picked.selection.rows if (picked is not None and len(shown) > 1) else []
+        source = shown.iloc[[rows[0]]] if rows else (shown if not shown.empty else tx)
 
     with tab_rules:
         used = tx.loc[tx.manual_category_id.isna() & tx.rule_id.notna()]
@@ -598,7 +615,10 @@ def _transactions_dialog_body(engine, transaction_ids: list[int], title: str, ke
                     f"({money(row.amount, row.currency)})"
                 )
             else:
-                st.markdown(f"**Nowa regula** na podstawie {'transakcji' if len(source) == 1 else 'calej grupy'}")
+                basis = "transakcji" if len(source) == 1 else (
+                    "transakcji bez kategorii" if len(source) < len(tx) else "calej grupy"
+                )
+                st.markdown(f"**Nowa regula** na podstawie {basis}")
             render_rule_builder(engine, rule_source(source), f"{key}_n{int(source.iloc[0].transaction_id) if len(source) == 1 else 'g'}")
         elif mode is not None and mode == picked_rule:
             st.divider()
