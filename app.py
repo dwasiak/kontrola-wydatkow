@@ -13,6 +13,8 @@ import streamlit as st
 
 from kontrola_wydatkow import repository as repo
 from kontrola_wydatkow.db import initialize
+from kontrola_wydatkow.formatting import format_amount, format_number, parse_amount
+from kontrola_wydatkow.grouping import GROUP_FIELDS, group_transactions
 from kontrola_wydatkow.importer import import_statement
 from kontrola_wydatkow.parsers import PARSERS, StatementParseError, detect_parser, get_parser
 from kontrola_wydatkow.settings import DatabaseSettings
@@ -22,6 +24,8 @@ st.set_page_config(page_title="Kontrola wydatkow", page_icon="💶", layout="wid
 # Paleta kategoryczna (kolejnosc stala): niebieski, pomaranczowy, morski
 BLUE, ORANGE, GRAY = "#257de0", "#f47230", "#9c9c9c"
 UNCATEGORIZED = "Nieskategoryzowane"
+# etykiety osi wykresow: 12.345 (kropka jako separator tysiecy)
+AXIS_LABEL = "replace(format(datum.value, ',.0f'), ',', '.')"
 
 
 # --- polaczenie ---------------------------------------------------------------
@@ -46,8 +50,22 @@ def engine_or_stop():
         st.stop()
 
 
-def money(value: float) -> str:
-    return f"{value:,.2f} €".replace(",", " ").replace(".", ",")
+def money(value, currency: str | None = "EUR") -> str:
+    return format_amount(value, currency)
+
+
+def read_amount(text):
+    """Kwota z pola tekstowego; przy blednym formacie pokazuje komunikat i zwraca None."""
+    try:
+        return parse_amount(text)
+    except ValueError:
+        st.error(f"Niepoprawna kwota: {text}. Uzyj formatu 1.234,56")
+        return None
+
+
+def styled(df: pd.DataFrame, money_columns: list[str], currency: str | None = "EUR"):
+    """Tabela z kwotami w formacie 1.234,56 € (sortowanie nadal po wartosciach liczbowych)."""
+    return df.style.format({c: (lambda v, cur=currency: format_amount(v, cur)) for c in money_columns if c in df})
 
 
 def category_maps(engine):
@@ -114,10 +132,10 @@ def page_analysis():
     k1.metric("Wydatki", money(expenses))
     k2.metric("Wplywy", money(income))
     k3.metric("Bilans", money(income - expenses))
-    k4.metric("Nieskategoryzowane", f"{len(uncategorized)}", help=money(uncategorized.amount.sum()), delta_color="off")
+    k4.metric("Nieskategoryzowane", f"{len(uncategorized)}", help=f"Suma: {money(uncategorized.amount.sum())}")
     if len(uncategorized):
         st.caption(
-            f"{len(uncategorized)} transakcji nie ma kategorii. Dodaj reguly w zakladce **Nieskategoryzowane**."
+            f"{len(uncategorized)} transakcji nie ma kategorii. Dodaj reguly w zakladce **Transakcje zgrupowane**."
         )
 
     monthly = analysed.assign(month=analysed.booking_date.dt.to_period("M").dt.to_timestamp())
@@ -131,6 +149,7 @@ def page_analysis():
         .reset_index()
         .melt("month", var_name="Rodzaj", value_name="Kwota")
     )
+    monthly["Kwota_txt"] = monthly.Kwota.map(money)
     st.subheader("Wydatki i wplywy miesiecznie")
     chart = (
         alt.Chart(monthly)
@@ -138,7 +157,7 @@ def page_analysis():
         .encode(
             x=alt.X("yearmonth(month):O", title=None, axis=alt.Axis(format="%m.%Y", labelAngle=0)),
             xOffset="Rodzaj:N",
-            y=alt.Y("Kwota:Q", title="EUR", axis=alt.Axis(grid=True, gridOpacity=0.3)),
+            y=alt.Y("Kwota:Q", title="EUR", axis=alt.Axis(grid=True, gridOpacity=0.3, labelExpr=AXIS_LABEL)),
             color=alt.Color(
                 "Rodzaj:N",
                 scale=alt.Scale(domain=["Wydatki", "Wplywy"], range=[BLUE, ORANGE]),
@@ -147,7 +166,7 @@ def page_analysis():
             tooltip=[
                 alt.Tooltip("yearmonth(month):T", title="Miesiac", format="%m.%Y"),
                 alt.Tooltip("Rodzaj:N"),
-                alt.Tooltip("Kwota:Q", format=",.2f"),
+                alt.Tooltip("Kwota_txt:N", title="Kwota"),
             ],
         )
         .properties(height=320)
@@ -166,16 +185,18 @@ def page_analysis():
         .sort_values("Kwota", ascending=False)
     )
     by_cat["Udzial"] = by_cat.Kwota / by_cat.Kwota.sum() if len(by_cat) else 0
+    by_cat["Kwota_txt"] = by_cat.Kwota.map(money)
+    by_cat["Etykieta"] = by_cat.Kwota.map(lambda v: format_number(v, 0))
     bars = (
         alt.Chart(by_cat)
         .mark_bar(cornerRadiusTopRight=3, cornerRadiusBottomRight=3)
         .encode(
             y=alt.Y("Nazwa:N", sort="-x", title=None),
-            x=alt.X("Kwota:Q", title="EUR", axis=alt.Axis(grid=True, gridOpacity=0.3)),
+            x=alt.X("Kwota:Q", title="EUR", axis=alt.Axis(grid=True, gridOpacity=0.3, labelExpr=AXIS_LABEL)),
             color=alt.condition(alt.datum.Nazwa == UNCATEGORIZED, alt.value(GRAY), alt.value(BLUE)),
             tooltip=[
                 alt.Tooltip("Nazwa:N"),
-                alt.Tooltip("Kwota:Q", format=",.2f"),
+                alt.Tooltip("Kwota_txt:N", title="Kwota"),
                 alt.Tooltip("Udzial:Q", format=".1%"),
                 alt.Tooltip("Liczba:Q", title="Transakcje"),
             ],
@@ -183,7 +204,7 @@ def page_analysis():
         .properties(height=max(200, 26 * len(by_cat)))
     )
     labels = bars.mark_text(align="left", dx=4, color="#666666").encode(
-        text=alt.Text("Kwota:Q", format=",.0f"), color=alt.value("#666666")
+        text=alt.Text("Etykieta:N"), color=alt.value("#666666")
     )
     st.altair_chart(bars + labels, use_container_width=True)
 
@@ -194,7 +215,7 @@ def page_analysis():
             .sort_index(axis=1)
         )
         pivot["Razem"] = pivot.sum(axis=1)
-        st.dataframe(pivot.sort_values("Razem", ascending=False).style.format("{:,.2f}"), use_container_width=True)
+        st.dataframe(pivot.sort_values("Razem", ascending=False).style.format(format_number), use_container_width=True)
 
     st.subheader("Najwieksi kontrahenci (wydatki)")
     top = (
@@ -206,7 +227,7 @@ def page_analysis():
         .sort_values("Kwota", ascending=False)
         .head(20)
     )
-    st.dataframe(top, hide_index=True, use_container_width=True, column_config={"Kwota": st.column_config.NumberColumn(format="%.2f €")})
+    st.dataframe(styled(top, ["Kwota"]), hide_index=True, use_container_width=True)
 
 
 def page_import():
@@ -282,6 +303,7 @@ def page_import():
 def page_transactions():
     engine = engine_or_stop()
     st.title("Transakcje")
+    show_flash()
     df = repo.transactions_frame(engine)
     if df.empty:
         st.info("Brak transakcji.")
@@ -329,22 +351,41 @@ def page_transactions():
             "Kategoria reczna": data.manual_category_id.map(by_id),
             "Notatka": data.note,
             "IBAN kontrahenta": data.counterparty_iban,
+            "Regula ›": False,
         }
     ).set_index("transaction_id")
+    st.caption(
+        "Zaznacz pole **Regula ›** przy transakcji, aby utworzyc dla niej regule albo edytowac regule, "
+        "ktora ja skategoryzowala. Kategorie reczna i notatke zapisujesz przyciskiem pod tabela."
+    )
+    editor_key = table_key("tx_editor")
     edited = st.data_editor(
-        view,
+        styled(view, ["Kwota"], _mode(data.currency) or "EUR"),
         use_container_width=True,
         height=600,
-        disabled=[c for c in view.columns if c not in ("Kategoria reczna", "Notatka")],
+        disabled=[c for c in view.columns if c not in ("Kategoria reczna", "Notatka", "Regula ›")],
         column_config={
-            "Kwota": st.column_config.NumberColumn(format="%.2f"),
+            "Regula ›": st.column_config.CheckboxColumn(
+                "Regula ›", help="Otwiera okno reguly dla tej transakcji", default=False
+            ),
             "Kategoria reczna": st.column_config.SelectboxColumn(
                 options=active_names, help="Ma pierwszenstwo przed regulami. Wyczysc, aby wrocic do reguly."
             ),
             "Data": st.column_config.DateColumn(format="DD.MM.YYYY"),
         },
-        key="tx_editor",
+        key=editor_key,
     )
+    rule_rows = edited.index[edited["Regula ›"].fillna(False).astype(bool)].tolist()
+    prev = st.session_state.get("tx_rule_prev", set())
+    st.session_state["tx_rule_prev"] = set(rule_rows)
+    if rule_rows:
+        newly = [r for r in rule_rows if r not in prev]
+        tid = int(newly[-1] if newly else rule_rows[-1])
+        row = data.set_index("transaction_id").loc[tid]
+        title = f"{row.booking_date:%d.%m.%Y} · {row.counterparty_name or row.booking_text or ''}"
+        show_transactions_panel(engine, [tid], title, "tx")
+    else:
+        st.session_state.pop("dialog_opened_for", None)
     changed = edited[
         (edited["Kategoria reczna"].fillna("") != view["Kategoria reczna"].fillna(""))
         | (edited["Notatka"].fillna("") != view["Notatka"].fillna(""))
@@ -400,83 +441,250 @@ def render_add_category_form(engine, key: str, expanded: bool = False) -> None:
         st.success(msg)
 
 
-def page_uncategorized():
-    engine = engine_or_stop()
-    st.title("Nieskategoryzowane")
-    df = repo.transactions_frame(engine)
-    data = df[df.category == UNCATEGORIZED] if not df.empty else df
-    if data.empty:
-        st.success("Wszystkie transakcje maja kategorie.")
-        return
-    if msg := st.session_state.pop("rule_saved_msg", None):
+def show_flash() -> None:
+    if msg := st.session_state.pop("flash", None):
         st.success(msg)
-    render_add_category_form(engine, "uncategorized")
 
-    groups = (
-        data.assign(
-            counterparty_name=data.counterparty_name.fillna(""),
-            counterparty_iban=data.counterparty_iban.fillna(""),
-        )
-        .groupby(["counterparty_name", "counterparty_iban", "booking_text"], dropna=False)
-        .agg(
-            Liczba=("amount", "size"),
-            Suma=("amount", "sum"),
-            Ostatnia=("booking_date", "max"),
-            Opis=("purpose", "first"),
-            Min=("amount", lambda a: a.abs().min()),
-            Max=("amount", lambda a: a.abs().max()),
-        )
-        .reset_index()
-        .sort_values(["Liczba", "Suma"], ascending=[False, True])
-    )
-    st.caption(
-        f"{len(data)} transakcji bez kategorii w {len(groups)} grupach. "
-        "Kliknij pole na poczatku wiersza, aby otworzyc okno nowej reguly (mozna w nim tez dodac kategorie)."
-    )
-    table_key = f"unc_table_{st.session_state.get('unc_table_ver', 0)}"
-    selection = st.dataframe(
-        groups.drop(columns=["Min", "Max"]).rename(
-            columns={"counterparty_name": "Kontrahent", "counterparty_iban": "IBAN", "booking_text": "Typ"}
+
+def finish_dialog(message: str) -> None:
+    """Zamyka okno po zapisie: komunikat, wyczyszczenie zaznaczen w tabelach, pelny rerun."""
+    st.session_state["flash"] = message
+    st.session_state["table_ver"] = st.session_state.get("table_ver", 0) + 1
+    for key in ("dialog_opened_for", "rule_inline"):
+        st.session_state.pop(key, None)
+    st.rerun()
+
+
+def table_key(name: str) -> str:
+    return f"{name}_{st.session_state.get('table_ver', 0)}"
+
+
+def open_dialog_once(marker, open_fn, *args) -> None:
+    """Otwiera okno raz dla danego zaznaczenia (kolejne reruny strony go nie otwieraja)."""
+    if st.session_state.get("dialog_opened_for") != marker:
+        st.session_state["dialog_opened_for"] = marker
+        open_fn(*args)
+
+
+def _mode(series: pd.Series) -> str:
+    values = series.dropna().astype(str)
+    values = values[values.str.strip() != ""]
+    return values.mode().iloc[0] if not values.empty else ""
+
+
+def rule_source(tx: pd.DataFrame) -> dict:
+    """Dane do wypelnienia nowej reguly z jednej lub wielu transakcji (najczestsze wartosci)."""
+    return {
+        "counterparty_name": _mode(tx.counterparty_name),
+        "counterparty_iban": _mode(tx.counterparty_iban),
+        "booking_text": _mode(tx.booking_text),
+        "purpose": _mode(tx.purpose),
+        "total": float(tx.amount.sum()),
+        "amount_min": float(tx.amount.abs().min()),
+        "amount_max": float(tx.amount.abs().max()),
+        "count": len(tx),
+        "currency": _mode(tx.currency) or "EUR",
+    }
+
+
+TX_COLUMNS = {
+    "booking_date": "Data",
+    "amount": "Kwota",
+    "counterparty_name": "Kontrahent",
+    "purpose": "Opis",
+    "booking_text": "Typ",
+    "category": "Kategoria",
+    "category_source": "Zrodlo kategorii",
+    "rule_label": "Regula",
+}
+
+
+def tx_view(tx: pd.DataFrame) -> pd.DataFrame:
+    view = tx.assign(
+        category_source=tx.manual_category_id.notna().map({True: "reczna", False: "regula"}).where(
+            tx.category != UNCATEGORIZED, "brak"
         ),
+        rule_label=tx.rule_name.where(tx.manual_category_id.isna(), ""),
+    )
+    return view[list(TX_COLUMNS)].rename(columns=TX_COLUMNS)
+
+
+def _transactions_dialog_body(engine, transaction_ids: list[int], title: str, key: str) -> None:
+    """Okno grupy (lub jednej transakcji): podglad transakcji i tworzenie/edycja reguly."""
+    df = repo.transactions_frame(engine)
+    tx = df[df.transaction_id.isin(transaction_ids)]
+    if tx.empty:
+        st.warning("Te transakcje juz nie istnieja.")
+        return
+    currency = _mode(tx.currency) or "EUR"
+    st.caption(f"{title} · {len(tx)} transakcji · suma {money(tx.amount.sum(), currency)}")
+
+    selected = tx
+    if len(tx) > 1:
+        st.markdown("**Transakcje w grupie** (zaznacz jedna, aby utworzyc lub edytowac regule tylko dla niej)")
+        picked = st.dataframe(
+            styled(tx_view(tx), ["Kwota"], currency),
+            hide_index=True,
+            use_container_width=True,
+            height=min(320, 38 + 35 * len(tx)),
+            on_select="rerun",
+            selection_mode="single-row",
+            key=f"{key}_tx",
+            column_config={"Data": st.column_config.DateColumn(format="DD.MM.YYYY")},
+        )
+        rows = picked.selection.rows if picked else []
+        if rows:
+            selected = tx.iloc[[rows[0]]]
+    else:
+        st.dataframe(
+            styled(tx_view(tx), ["Kwota"], currency),
+            hide_index=True,
+            use_container_width=True,
+            column_config={"Data": st.column_config.DateColumn(format="DD.MM.YYYY")},
+        )
+
+    single = len(selected) == 1
+    if single and len(tx) > 1:
+        row = selected.iloc[0]
+        st.info(f"Regula dla transakcji z {row.booking_date:%d.%m.%Y} na {money(row.amount, row.currency)}.")
+    rules_used = (
+        selected.loc[selected.manual_category_id.isna() & selected.rule_id.notna(), ["rule_id", "rule_name"]]
+        .drop_duplicates()
+        .astype({"rule_id": int})
+    )
+    actions = ["Nowa regula"] + [f"Edytuj regule: {r.rule_name}" for r in rules_used.itertuples()]
+    sub = f"{key}_{'t' + str(int(selected.iloc[0].transaction_id)) if single else 'g'}"
+    action = st.radio("Co chcesz zrobic?", actions, horizontal=True, key=f"{sub}_action")
+    st.divider()
+    if action == "Nowa regula":
+        render_rule_builder(engine, rule_source(selected), sub)
+    else:
+        rule_id = int(rules_used.iloc[actions.index(action) - 1].rule_id)
+        _rule_edit_body(engine, rule_id)
+
+
+DIALOG = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
+transactions_dialog = (
+    DIALOG("Transakcje i regula", width="large")(_transactions_dialog_body) if DIALOG else None
+)
+
+
+def show_transactions_panel(engine, transaction_ids: list[int], title: str, key: str) -> None:
+    """Otwiera okno (albo, w starszym Streamlit, pokazuje panel pod tabela)."""
+    if DIALOG is None:
+        st.subheader(title)
+        _transactions_dialog_body(engine, transaction_ids, title, key)
+        return
+    marker = (key, tuple(sorted(transaction_ids)))
+    if st.button("Otworz okno zaznaczonego wiersza", key=f"{key}_reopen"):
+        transactions_dialog(engine, transaction_ids, title, key)
+        st.session_state["dialog_opened_for"] = marker
+        return
+    open_dialog_once(marker, transactions_dialog, engine, transaction_ids, title, key)
+
+
+GROUPED_SETTINGS_KEY = "grouped.settings"
+
+
+def _save_grouped_settings(engine) -> None:
+    repo.set_setting(
+        engine,
+        GROUPED_SETTINGS_KEY,
+        {
+            "fields": st.session_state.get("grp_fields", ["counterparty"]),
+            "full_text": bool(st.session_state.get("grp_full")),
+            "only_uncategorized": bool(st.session_state.get("grp_uncat")),
+        },
+    )
+
+
+def page_grouped():
+    engine = engine_or_stop()
+    st.title("Transakcje zgrupowane")
+    show_flash()
+    df = repo.transactions_frame(engine)
+    if df.empty:
+        st.info("Brak transakcji. Zaimportuj wyciag w zakladce **Import wyciagow**.")
+        return
+    render_add_category_form(engine, "grouped")
+
+    saved = repo.get_setting(engine, GROUPED_SETTINGS_KEY, {}) or {}
+    st.session_state.setdefault("grp_fields", [f for f in saved.get("fields", ["counterparty"]) if f in GROUP_FIELDS])
+    st.session_state.setdefault("grp_full", bool(saved.get("full_text", False)))
+    st.session_state.setdefault("grp_uncat", bool(saved.get("only_uncategorized", True)))
+
+    c1, c2, c3 = st.columns([3, 2, 2])
+    fields = c1.multiselect(
+        "Grupuj po",
+        list(GROUP_FIELDS),
+        format_func=lambda f: GROUP_FIELDS[f][0],
+        key="grp_fields",
+        on_change=_save_grouped_settings,
+        args=(engine,),
+        help="Mozesz wybrac kilka pol naraz. Wybor jest zapamietywany.",
+    )
+    with c2:
+        period = date_filter("grp_period", df, default_days=None)
+    with c3:
+        search = st.text_input("Szukaj", placeholder="kontrahent, opis, IBAN")
+    t1, t2 = st.columns(2)
+    t1.toggle(
+        "Tylko grupy z nieskategoryzowanymi transakcjami", key="grp_uncat",
+        on_change=_save_grouped_settings, args=(engine,),
+    )
+    t2.toggle(
+        "Pelny tekst (bez usuwania numerow i dat)", key="grp_full",
+        on_change=_save_grouped_settings, args=(engine,),
+        help="Domyslnie z nazwy kontrahenta i opisu usuwane sa slowa z cyframi (numery terminali, daty), "
+        "a z nazwy kontrahenta takze czesc po '/'. Dzieki temu np. wszystkie zakupy w REWE tworza jedna grupe.",
+    )
+    if not fields:
+        st.warning("Wybierz co najmniej jedno pole grupowania.")
+        return
+
+    data = apply_period(df, period)
+    if search:
+        hay = (
+            data.counterparty_name.fillna("") + " " + data.purpose.fillna("") + " " + data.counterparty_iban.fillna("")
+        ).str.lower()
+        data = data[hay.str.contains(search.lower(), regex=False)]
+    groups = group_transactions(data, fields, full_text=st.session_state["grp_full"])
+    if st.session_state["grp_uncat"]:
+        groups = groups[groups["Bez kategorii"] > 0]
+    uncategorized_total = int((data.category == UNCATEGORIZED).sum())
+    st.caption(
+        f"{len(groups)} grup · {int(groups.Liczba.sum())} transakcji · "
+        f"bez kategorii w calym okresie: {uncategorized_total}. "
+        "Kliknij pole na poczatku wiersza, aby zobaczyc transakcje grupy i utworzyc lub edytowac regule."
+    )
+    key_cols = [GROUP_FIELDS[f][2] for f in fields]
+    view_cols = key_cols + [
+        "Suma", "Liczba", "Pierwsza", "Ostatnia", "Reguly", "Kategorie", "Bez kategorii", "Kategoria", "Grupa kategorii",
+    ]
+    currency = _mode(data.currency) or "EUR"
+    selection = st.dataframe(
+        styled(groups[view_cols], ["Suma"], currency),
         hide_index=True,
         use_container_width=True,
-        height=420,
+        height=520,
         on_select="rerun",
         selection_mode="single-row",
-        key=table_key,
+        key=table_key("grp_table"),
         column_config={
-            "Suma": st.column_config.NumberColumn(format="%.2f"),
+            "Pierwsza": st.column_config.DateColumn(format="DD.MM.YYYY"),
             "Ostatnia": st.column_config.DateColumn(format="DD.MM.YYYY"),
+            "Reguly": st.column_config.NumberColumn("Reguly", help="Ile roznych regul skategoryzowalo transakcje grupy"),
+            "Kategorie": st.column_config.NumberColumn("Kategorie", help="Ile roznych kategorii maja transakcje grupy"),
+            "Kategoria": st.column_config.TextColumn("Kategoria", help="Wypelniona, gdy cala grupa ma jedna kategorie"),
         },
     )
     rows = selection.selection.rows if selection else []
     if not rows:
-        st.session_state.pop("unc_dialog_opened_for", None)
+        st.session_state.pop("dialog_opened_for", None)
         return
     group = groups.iloc[rows[0]]
-    group_key = f"g{rows[0]}_{group.counterparty_name}_{group.counterparty_iban}_{group.booking_text}"
-
-    if DIALOG is None:  # starsza wersja Streamlit bez okien dialogowych
-        st.subheader("Nowa regula dla zaznaczonej grupy")
-        render_rule_builder(engine, group, f"g{rows[0]}")
-        return
-
-    reopen = st.button("Otworz okno reguly dla zaznaczonego wiersza")
-    if reopen or st.session_state.get("unc_dialog_opened_for") != group_key:
-        st.session_state["unc_dialog_opened_for"] = group_key
-        rule_dialog(engine, group, f"g{rows[0]}")
-
-
-DIALOG = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
-
-
-def _rule_dialog_body(engine, group: pd.Series, key: str) -> None:
-    title = group.counterparty_name or group.booking_text or "(bez nazwy)"
-    st.caption(f"{title} · {int(group.Liczba)} transakcji · {money(group.Suma)}")
-    render_rule_builder(engine, group, key)
-
-
-rule_dialog = DIALOG("Nowa regula", width="large")(_rule_dialog_body) if DIALOG else None
+    title = " · ".join(str(group[c]) for c in key_cols)
+    show_transactions_panel(engine, [int(t) for t in group.transaction_ids], title, "grp")
 
 
 NEW_CATEGORY = "+ Nowa kategoria..."
@@ -500,7 +708,7 @@ def _save_copy_fields(engine) -> None:
     )
 
 
-def render_rule_builder(engine, group: pd.Series, key: str) -> None:
+def render_rule_builder(engine, src: dict, key: str) -> None:
     """Formularz reguly z checkboxami wyboru kopiowanych pol (stan zapamietywany w bazie)."""
     cats, _, by_name, active_names = category_maps(engine)
 
@@ -515,12 +723,12 @@ def render_rule_builder(engine, group: pd.Series, key: str) -> None:
         for field, (label, _) in COPY_FIELDS.items():
             st.checkbox(label, key=f"copy_{field}", on_change=_save_copy_fields, args=(engine,))
 
-    is_expense = group.Suma < 0
+    is_expense = src["total"] < 0
     sources = {
-        "counterparty": suggested_keyword(group.counterparty_name),
-        "iban": group.counterparty_iban,
-        "booking_text": group.booking_text or "",
-        "purpose": suggested_keyword(group.Opis, max_words=4),
+        "counterparty": suggested_keyword(src["counterparty_name"]),
+        "iban": src["counterparty_iban"],
+        "booking_text": src["booking_text"] or "",
+        "purpose": suggested_keyword(src["purpose"], max_words=4),
     }
     rule: dict = {"is_active": True}
     with right:
@@ -533,7 +741,7 @@ def render_rule_builder(engine, group: pd.Series, key: str) -> None:
             if not sources["iban"]:
                 st.caption("Ta grupa nie ma IBAN kontrahenta.")
             rule["counterparty_ibans"] = st.text_input("IBAN kontrahenta", value=sources["iban"], key=f"iban_{key}")
-            if (group.booking_text or "").startswith("KARTENZAHLUNG"):
+            if (src["booking_text"] or "").startswith("KARTENZAHLUNG"):
                 st.caption("Uwaga: przy platnosci karta IBAN nalezy do operatora platnosci, wspolnego dla wielu sklepow.")
         if st.session_state["copy_booking_text"]:
             rule["booking_text_keywords"] = st.text_input(
@@ -546,11 +754,11 @@ def render_rule_builder(engine, group: pd.Series, key: str) -> None:
             st.caption(f"Znak kwoty: {'obciazenia (-)' if is_expense else 'uznania (+)'}")
         if st.session_state["copy_amount"]:
             a1, a2 = st.columns(2)
-            rule["amount_min"] = a1.number_input(
-                "Kwota od", value=float(group.Min), min_value=0.0, step=1.0, format="%.2f", key=f"amin_{key}"
+            rule["amount_min"] = read_amount(
+                a1.text_input("Kwota od (bez znaku)", value=format_number(src["amount_min"]), key=f"amin_{key}")
             )
-            rule["amount_max"] = a2.number_input(
-                "Kwota do", value=float(group.Max), min_value=0.0, step=1.0, format="%.2f", key=f"amax_{key}"
+            rule["amount_max"] = read_amount(
+                a2.text_input("Kwota do (bez znaku)", value=format_number(src["amount_max"]), key=f"amax_{key}")
             )
         if not any(rule.get(f) for f in ("counterparty_keywords", "counterparty_ibans", "booking_text_keywords", "purpose_keywords")):
             st.warning("Zaznacz i wypelnij co najmniej jedno z pol: kontrahent, IBAN, typ operacji albo opis.")
@@ -590,10 +798,19 @@ def render_rule_builder(engine, group: pd.Series, key: str) -> None:
         + (f", w tym {len(already)} majacych juz inna kategorie (wygrywa regula o nizszym priorytecie)." if len(already) else ".")
     )
     st.dataframe(
-        matches[["booking_date", "amount", "counterparty_name", "purpose", "category"]].head(50),
+        styled(matches[["booking_date", "amount", "counterparty_name", "purpose", "category", "rule_name"]].head(500),
+               ["amount"], src.get("currency", "EUR")),
         hide_index=True,
         use_container_width=True,
-        column_config={"booking_date": st.column_config.DateColumn("Data", format="DD.MM.YYYY")},
+        height=260,
+        column_config={
+            "booking_date": st.column_config.DateColumn("Data", format="DD.MM.YYYY"),
+            "amount": st.column_config.NumberColumn("Kwota"),
+            "counterparty_name": "Kontrahent",
+            "purpose": "Opis",
+            "category": "Obecna kategoria",
+            "rule_name": "Obecna regula",
+        },
     )
     if st.button("Zapisz regule i przelicz kategorie", type="primary", disabled=matches.empty, key=f"save_{key}"):
         try:
@@ -604,14 +821,11 @@ def render_rule_builder(engine, group: pd.Series, key: str) -> None:
             st.error(str(exc))
             return
         stats = repo.recategorize(engine)
-        st.session_state["rule_saved_msg"] = (
+        finish_dialog(
             f"Zapisano regule '{rule['name']}'"
             + (f" i kategorie '{new_category['name']}'" if new_category else "")
             + f". Bez kategorii zostalo {stats.uncategorized} transakcji."
         )
-        st.session_state["unc_table_ver"] = st.session_state.get("unc_table_ver", 0) + 1
-        st.session_state.pop("unc_dialog_opened_for", None)
-        st.rerun()
 
 
 RULE_VIEW_COLUMNS = [
@@ -632,8 +846,8 @@ RULE_COLUMN_CONFIG = {
     "any_text_keywords": st.column_config.TextColumn("Slowa: kontrahent lub opis"),
     "booking_text_keywords": st.column_config.TextColumn("Typ operacji"),
     "amount_sign": st.column_config.TextColumn("Znak"),
-    "amount_min": st.column_config.NumberColumn("Kwota od", format="%.2f"),
-    "amount_max": st.column_config.NumberColumn("Kwota do", format="%.2f"),
+    "amount_min": st.column_config.NumberColumn("Kwota od"),
+    "amount_max": st.column_config.NumberColumn("Kwota do"),
     "notes": st.column_config.TextColumn("Notatki"),
 }
 
@@ -645,11 +859,7 @@ def _text(value) -> str:
 
 
 def _close_rules_dialog(message: str) -> None:
-    st.session_state["rules_msg"] = message
-    st.session_state["rules_table_ver"] = st.session_state.get("rules_table_ver", 0) + 1
-    st.session_state.pop("rules_dialog_for", None)
-    st.session_state.pop("rule_inline", None)
-    st.rerun()
+    finish_dialog(message)
 
 
 def _rule_edit_body(engine, rule_id: int | None) -> None:
@@ -703,19 +913,9 @@ def _rule_edit_body(engine, rule_id: int | None) -> None:
     sign = w2.selectbox("Znak kwoty", sign_options, index=sign_options.index(_text(current.get("amount_sign")) or "dowolny"),
                         key=f"{k}_sign")
     a1, a2 = st.columns(2)
-    amin = a1.text_input("Kwota od (bez znaku)", _text(current.get("amount_min")), key=f"{k}_amin")
-    amax = a2.text_input("Kwota do (bez znaku)", _text(current.get("amount_max")), key=f"{k}_amax")
+    amin = a1.text_input("Kwota od (bez znaku)", format_number(current.get("amount_min")), key=f"{k}_amin")
+    amax = a2.text_input("Kwota do (bez znaku)", format_number(current.get("amount_max")), key=f"{k}_amax")
     notes = st.text_input("Notatki", _text(current.get("notes")), key=f"{k}_notes")
-
-    def to_amount(text: str):
-        text = text.strip().replace(" ", "").replace(",", ".")
-        if not text:
-            return None
-        try:
-            return float(text)
-        except ValueError:
-            st.error(f"Niepoprawna kwota: {text}")
-            return None
 
     rule = {
         "rule_id": rule_id,
@@ -725,8 +925,8 @@ def _rule_edit_body(engine, rule_id: int | None) -> None:
         "is_active": is_active,
         **fields,
         "amount_sign": None if sign == "dowolny" else sign,
-        "amount_min": to_amount(amin),
-        "amount_max": to_amount(amax),
+        "amount_min": read_amount(amin),
+        "amount_max": read_amount(amax),
         "notes": notes,
     }
 
@@ -738,13 +938,14 @@ def _rule_edit_body(engine, rule_id: int | None) -> None:
     )
     if not matches.empty:
         st.dataframe(
-            matches[["booking_date", "amount", "counterparty_name", "purpose", "category", "rule_name"]].head(500),
+            styled(matches[["booking_date", "amount", "counterparty_name", "purpose", "category", "rule_name"]].head(500),
+                   ["amount"], _mode(matches.currency) or "EUR"),
             hide_index=True,
             use_container_width=True,
             height=300,
             column_config={
                 "booking_date": st.column_config.DateColumn("Data", format="DD.MM.YYYY"),
-                "amount": st.column_config.NumberColumn("Kwota", format="%.2f"),
+                "amount": st.column_config.NumberColumn("Kwota"),
                 "counterparty_name": "Kontrahent",
                 "purpose": "Opis",
                 "category": "Obecna kategoria",
@@ -793,8 +994,7 @@ def page_rules():
             "znaczenia. Wygrywa pierwsza pasujaca regula wedlug priorytetu (nizszy = wazniejszy). "
             "Kategoria ustawiona recznie przy transakcji ma pierwszenstwo przed regulami."
         )
-        if msg := st.session_state.pop("rules_msg", None):
-            st.success(msg)
+        show_flash()
         rules = repo.list_rules(engine)
         rules["category"] = rules.category_id.map(by_id)
         counts = repo.rule_transaction_counts(engine)
@@ -809,15 +1009,16 @@ def page_rules():
             hay = shown.drop(columns=["rule_id", "category_id"]).astype(str).agg(" ".join, axis=1).str.lower()
             shown = shown[hay.str.contains(search.lower(), regex=False)]
         st.caption("Kliknij pole na poczatku wiersza, aby edytowac albo usunac regule w okienku.")
-        table_key = f"rules_table_{st.session_state.get('rules_table_ver', 0)}"
+
         selection = st.dataframe(
-            shown[RULE_VIEW_COLUMNS].fillna({c: "" for c in repo.RULE_TEXT_COLUMNS}),
+            styled(shown[RULE_VIEW_COLUMNS].fillna({c: "" for c in repo.RULE_TEXT_COLUMNS}),
+                   ["amount_min", "amount_max"], None),
             hide_index=True,
             use_container_width=True,
             height=560,
             on_select="rerun",
             selection_mode="single-row",
-            key=table_key,
+            key=table_key("rules_table"),
             column_config=RULE_COLUMN_CONFIG,
         )
         rows = selection.selection.rows if selection else []
@@ -832,17 +1033,17 @@ def page_rules():
                 st.subheader("Nowa regula" if rule_id is None else "Edycja reguly")
                 _rule_edit_body(engine, rule_id)
         elif new_clicked:
-            st.session_state["rules_dialog_for"] = "new"
+            st.session_state["dialog_opened_for"] = ("rule", "new")
             rule_edit_dialog(engine, None)
         elif rows:
             rule_id = int(shown.iloc[rows[0]].rule_id)
-            if st.session_state.get("rules_dialog_for") != rule_id:
-                st.session_state["rules_dialog_for"] = rule_id
-                rule_edit_dialog(engine, rule_id)
             if st.button("Otworz okno edycji zaznaczonej reguly"):
+                st.session_state["dialog_opened_for"] = ("rule", rule_id)
                 rule_edit_dialog(engine, rule_id)
+            else:
+                open_dialog_once(("rule", rule_id), rule_edit_dialog, engine, rule_id)
         else:
-            st.session_state.pop("rules_dialog_for", None)
+            st.session_state.pop("dialog_opened_for", None)
 
     with tab_cats:
         st.write(
@@ -914,7 +1115,7 @@ pages = [
     st.Page(page_analysis, title="Analiza", icon="📊", default=True),
     st.Page(page_import, title="Import wyciagow", icon="📥"),
     st.Page(page_transactions, title="Transakcje", icon="📄"),
-    st.Page(page_uncategorized, title="Nieskategoryzowane", icon="❓"),
+    st.Page(page_grouped, title="Transakcje zgrupowane", icon="🗂️"),
     st.Page(page_rules, title="Reguly i kategorie", icon="🏷️"),
     st.Page(page_settings, title="Ustawienia", icon="⚙️"),
 ]

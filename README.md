@@ -12,12 +12,24 @@ SQL Server Express, analiza w aplikacji i w Power BI Desktop.
   kontrahenta i opisie, typ operacji, znak i zakres kwoty) z priorytetami. Po kazdym
   imporcie i zmianie regul wszystkie transakcje sa kategoryzowane od nowa. Pojedyncza
   transakcje mozna tez skategoryzowac recznie (ma pierwszenstwo przed regulami).
-- **Nieskategoryzowane** - lista transakcji bez kategorii pogrupowana wedlug kontrahenta,
-  z tworzeniem reguly jednym kliknieciem i podgladem, do czego regula pasuje.
+- **Transakcje zgrupowane** - grupowanie po koncie kontrahenta (IBAN), nazwie kontrahenta
+  i opisie (dowolne polaczenie, wybor zapamietywany). Dla kazdej grupy: suma, liczba
+  transakcji, data pierwszej i ostatniej, liczba regul i kategorii oraz kategoria i grupa,
+  gdy jest jedna. Filtr grup z nieskategoryzowanymi transakcjami. Po zaznaczeniu grupy
+  otwiera sie okno z jej transakcjami (z kategoria kazdej z nich), w ktorym tworzysz nowa
+  regule albo edytujesz istniejaca - dla calej grupy lub jednej transakcji.
+- **Transakcje** - lista z reczna kategoria i notatka; pole "Regula ›" otwiera okno reguly
+  dla pojedynczej transakcji.
 - **Analiza** - wydatki i wplywy miesiecznie, struktura wydatkow wedlug grup i kategorii,
   najwieksi kontrahenci. Transfery (przelewy wlasne, inwestycje, splata karty) sa
   domyslnie wylaczone z analizy.
 - **Power BI** - widoki SQL `dbo.v_transakcje`, `dbo.v_miesieczne_kategorie`, `dbo.v_kategorie`.
+
+## Format kwot
+
+Wszystkie kwoty sa pokazywane z kropka jako separatorem tysiecy i przecinkiem
+dziesietnym, z waluta konta za kwota, np. `-1.234,56 €`. W polach kwot mozna wpisac
+`1.234,56`, `1234,56` albo `1234.56`.
 
 ## Wymagania
 
