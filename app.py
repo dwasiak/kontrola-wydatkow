@@ -343,9 +343,9 @@ def page_transactions():
             "transaction_id": data.transaction_id,
             "Data": data.booking_date.dt.date,
             "Kwota": data.amount,
-            "Kontrahent": data.counterparty_name,
-            "Opis": data.purpose,
-            "Typ": data.booking_text,
+            "Kontrahent": data.counterparty_name.fillna(""),
+            "Opis": data.purpose.fillna(""),
+            "Typ": data.booking_text.fillna(""),
             "Kategoria": data.category,
             "Regula": data.rule_name.where(data.manual_category_id.isna()),
             "Kategoria reczna": data.manual_category_id.map(by_id),
@@ -509,8 +509,22 @@ def tx_view(tx: pd.DataFrame) -> pd.DataFrame:
     return view[list(TX_COLUMNS)].rename(columns=TX_COLUMNS)
 
 
+def tx_table(tx: pd.DataFrame, key: str | None = None, height: int | None = None, selectable: bool = False):
+    """Tabela transakcji z kategoria, zrodlem kategorii i regula (kwoty w formacie 1.234,56 €)."""
+    view = tx_view(tx).fillna({"Kontrahent": "", "Opis": "", "Typ": "", "Regula": ""})
+    kwargs = dict(
+        hide_index=True,
+        use_container_width=True,
+        height=height or min(360, 38 + 35 * max(len(tx), 1)),
+        column_config={"Data": st.column_config.DateColumn(format="DD.MM.YYYY")},
+    )
+    if selectable:
+        kwargs.update(on_select="rerun", selection_mode="single-row", key=key)
+    return st.dataframe(styled(view, ["Kwota"], _mode(tx.currency) or "EUR"), **kwargs)
+
+
 def _transactions_dialog_body(engine, transaction_ids: list[int], title: str, key: str) -> None:
-    """Okno grupy (lub jednej transakcji): podglad transakcji i tworzenie/edycja reguly."""
+    """Okno grupy (lub jednej transakcji) z zakladkami Transakcje i Reguly."""
     df = repo.transactions_frame(engine)
     tx = df[df.transaction_id.isin(transaction_ids)]
     if tx.empty:
@@ -518,49 +532,89 @@ def _transactions_dialog_body(engine, transaction_ids: list[int], title: str, ke
         return
     currency = _mode(tx.currency) or "EUR"
     st.caption(f"{title} · {len(tx)} transakcji · suma {money(tx.amount.sum(), currency)}")
+    tab_tx, tab_rules = st.tabs(["Transakcje", "Reguly"])
 
-    selected = tx
-    if len(tx) > 1:
-        st.markdown("**Transakcje w grupie** (zaznacz jedna, aby utworzyc lub edytowac regule tylko dla niej)")
-        picked = st.dataframe(
-            styled(tx_view(tx), ["Kwota"], currency),
-            hide_index=True,
-            use_container_width=True,
-            height=min(320, 38 + 35 * len(tx)),
-            on_select="rerun",
-            selection_mode="single-row",
-            key=f"{key}_tx",
-            column_config={"Data": st.column_config.DateColumn(format="DD.MM.YYYY")},
-        )
-        rows = picked.selection.rows if picked else []
-        if rows:
-            selected = tx.iloc[[rows[0]]]
-    else:
-        st.dataframe(
-            styled(tx_view(tx), ["Kwota"], currency),
-            hide_index=True,
-            use_container_width=True,
-            column_config={"Data": st.column_config.DateColumn(format="DD.MM.YYYY")},
-        )
+    with tab_tx:
+        if len(tx) > 1:
+            st.caption(
+                "Zaznacz transakcje, jesli nowa regula (zakladka Reguly) ma byc utworzona na jej podstawie, "
+                "a nie na podstawie calej grupy."
+            )
+        picked = tx_table(tx, key=f"{key}_tx", selectable=len(tx) > 1)
+        rows = picked.selection.rows if (picked is not None and len(tx) > 1) else []
+        source = tx.iloc[[rows[0]]] if rows else tx
 
-    single = len(selected) == 1
-    if single and len(tx) > 1:
-        row = selected.iloc[0]
-        st.info(f"Regula dla transakcji z {row.booking_date:%d.%m.%Y} na {money(row.amount, row.currency)}.")
-    rules_used = (
-        selected.loc[selected.manual_category_id.isna() & selected.rule_id.notna(), ["rule_id", "rule_name"]]
-        .drop_duplicates()
-        .astype({"rule_id": int})
+    with tab_rules:
+        used = tx.loc[tx.manual_category_id.isna() & tx.rule_id.notna()]
+        rules_all = repo.list_rules(engine)
+        _, by_id, _, _ = category_maps(engine)
+        totals = repo.rule_transaction_counts(engine)
+        in_group = used.rule_id.astype(int).value_counts()
+        rules = rules_all[rules_all.rule_id.isin(in_group.index)].assign(
+            Kategoria=lambda r: r.category_id.map(by_id),
+            **{
+                "W tej grupie": lambda r: r.rule_id.map(in_group).fillna(0).astype(int),
+                "Wszystkie": lambda r: r.rule_id.map(totals).fillna(0).astype(int),
+            },
+        )
+        manual = int(tx.manual_category_id.notna().sum())
+        uncategorized = int((tx.category == UNCATEGORIZED).sum())
+        st.caption(
+            f"Reguly, ktore skategoryzowaly transakcje tej grupy. Recznie: {manual}, bez kategorii: {uncategorized}. "
+            "Zaznacz regule, aby zobaczyc wszystkie jej transakcje oraz ja edytowac lub usunac."
+        )
+        ver = st.session_state.get(f"{key}_rv", 0)
+        if st.button("+ Nowa regula", type="primary", key=f"{key}_new"):
+            st.session_state[f"{key}_mode"] = "new"
+            st.session_state[f"{key}_rv"] = ver + 1
+            ver += 1
+        picked_rule = None
+        if not rules.empty:
+            sel = st.dataframe(
+                rules[["rule_id", "priority", "name", "Kategoria", "W tej grupie", "Wszystkie"]].rename(
+                    columns={"rule_id": "ID", "priority": "Priorytet", "name": "Nazwa"}
+                ),
+                hide_index=True,
+                use_container_width=True,
+                height=min(250, 38 + 35 * len(rules)),
+                on_select="rerun",
+                selection_mode="single-row",
+                key=f"{key}_rules_{ver}",
+            )
+            rule_rows = sel.selection.rows if sel else []
+            if rule_rows:
+                picked_rule = int(rules.iloc[rule_rows[0]].rule_id)
+                st.session_state[f"{key}_mode"] = picked_rule
+        else:
+            st.info("Zadna regula nie kategoryzuje transakcji tej grupy.")
+
+        mode = st.session_state.get(f"{key}_mode")
+        if mode == "new":
+            st.divider()
+            if len(source) == 1 and len(tx) > 1:
+                row = source.iloc[0]
+                st.markdown(
+                    f"**Nowa regula** na podstawie transakcji z {row.booking_date:%d.%m.%Y} "
+                    f"({money(row.amount, row.currency)})"
+                )
+            else:
+                st.markdown(f"**Nowa regula** na podstawie {'transakcji' if len(source) == 1 else 'calej grupy'}")
+            render_rule_builder(engine, rule_source(source), f"{key}_n{int(source.iloc[0].transaction_id) if len(source) == 1 else 'g'}")
+        elif mode is not None and mode == picked_rule:
+            st.divider()
+            render_rule_detail(engine, df, mode, rules.set_index("rule_id").loc[mode, "name"])
+
+
+def render_rule_detail(engine, df: pd.DataFrame, rule_id: int, name: str) -> None:
+    """Wszystkie transakcje skategoryzowane regula oraz formularz jej edycji i usuwania."""
+    rule_tx = df[(df.rule_id == rule_id) & df.manual_category_id.isna()]
+    currency = _mode(rule_tx.currency) or "EUR"
+    st.markdown(
+        f"**Wszystkie transakcje reguly '{name}'** ({len(rule_tx)}, suma {money(rule_tx.amount.sum(), currency)})"
     )
-    actions = ["Nowa regula"] + [f"Edytuj regule: {r.rule_name}" for r in rules_used.itertuples()]
-    sub = f"{key}_{'t' + str(int(selected.iloc[0].transaction_id)) if single else 'g'}"
-    action = st.radio("Co chcesz zrobic?", actions, horizontal=True, key=f"{sub}_action")
-    st.divider()
-    if action == "Nowa regula":
-        render_rule_builder(engine, rule_source(selected), sub)
-    else:
-        rule_id = int(rules_used.iloc[actions.index(action) - 1].rule_id)
-        _rule_edit_body(engine, rule_id)
+    tx_table(rule_tx, height=260)
+    st.markdown("**Edycja reguly**")
+    _rule_edit_body(engine, rule_id, preview_expanded=False)
 
 
 DIALOG = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
@@ -576,11 +630,11 @@ def show_transactions_panel(engine, transaction_ids: list[int], title: str, key:
         _transactions_dialog_body(engine, transaction_ids, title, key)
         return
     marker = (key, tuple(sorted(transaction_ids)))
-    if st.button("Otworz okno zaznaczonego wiersza", key=f"{key}_reopen"):
-        transactions_dialog(engine, transaction_ids, title, key)
+    reopen = st.button("Otworz okno zaznaczonego wiersza", key=f"{key}_reopen")
+    if reopen or st.session_state.get("dialog_opened_for") != marker:
         st.session_state["dialog_opened_for"] = marker
-        return
-    open_dialog_once(marker, transactions_dialog, engine, transaction_ids, title, key)
+        st.session_state.pop(f"{key}_mode", None)  # nowe okno zaczyna bez wybranej reguly
+        transactions_dialog(engine, transaction_ids, title, key)
 
 
 GROUPED_SETTINGS_KEY = "grouped.settings"
@@ -862,7 +916,7 @@ def _close_rules_dialog(message: str) -> None:
     finish_dialog(message)
 
 
-def _rule_edit_body(engine, rule_id: int | None) -> None:
+def _rule_edit_body(engine, rule_id: int | None, preview_expanded: bool = True) -> None:
     """Formularz edycji (rule_id) albo dodania (None) reguly."""
     cats, by_id, by_name, active_names = category_maps(engine)
     rules = repo.list_rules(engine).set_index("rule_id")
@@ -937,7 +991,8 @@ def _rule_edit_body(engine, rule_id: int | None) -> None:
         + (f"; {len(other)} z nich ma teraz kategorie z innej reguly albo brak kategorii." if len(other) else ".")
     )
     if not matches.empty:
-        st.dataframe(
+        preview = st.container() if preview_expanded else st.expander("Podglad: transakcje pasujace do warunkow")
+        preview.dataframe(
             styled(matches[["booking_date", "amount", "counterparty_name", "purpose", "category", "rule_name"]].head(500),
                    ["amount"], _mode(matches.currency) or "EUR"),
             hide_index=True,
