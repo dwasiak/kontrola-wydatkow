@@ -61,3 +61,21 @@ def test_parse_amount():
     assert parse_amount("95.00") == 95.0
     assert parse_amount("1.234.567") == 1234567
     assert parse_amount(" ") is None
+
+
+def test_resolve_active_selection():
+    from kontrola_wydatkow.grouping import resolve_active_selection as r
+
+    # klikniecie w Kindergeld
+    state, active = r({}, {"kg", "kr"}, {"kg": (1,)}, None)
+    assert active == "kg"
+    # okno zamkniete, potem klikniecie w Kredyty: stare zaznaczenie Kindergeld zostaje w tabeli
+    state, active = r(state, {"kg", "kr"}, {"kg": (1,), "kr": (2,)}, active)
+    assert active == "kr"
+    # zwiniecie galezi Kindergeld i ponowne rozwiniecie nie aktywuje jej
+    state, active = r(state, {"kr"}, {"kr": (2,)}, active)
+    state, active = r(state, {"kg", "kr"}, {"kg": (1,), "kr": (2,)}, active)
+    assert active == "kr"
+    # odznaczenie aktywnego wiersza
+    state, active = r(state, {"kg", "kr"}, {"kg": (1,)}, active)
+    assert active is None

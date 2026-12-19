@@ -5,6 +5,7 @@ Uruchomienie:  streamlit run app.py   (albo Uruchom_Kontrola_wydatkow.bat)
 
 from __future__ import annotations
 
+import zlib
 from datetime import date, timedelta
 
 import altair as alt
@@ -14,7 +15,7 @@ import streamlit as st
 from kontrola_wydatkow import repository as repo
 from kontrola_wydatkow.db import initialize
 from kontrola_wydatkow.formatting import format_amount, format_number, parse_amount
-from kontrola_wydatkow.grouping import GROUP_FIELDS, group_transactions
+from kontrola_wydatkow.grouping import GROUP_FIELDS, group_transactions, resolve_active_selection
 from kontrola_wydatkow.importer import import_statement
 from kontrola_wydatkow.parsers import PARSERS, StatementParseError, detect_parser, get_parser
 from kontrola_wydatkow.settings import DatabaseSettings
@@ -649,12 +650,15 @@ def show_transactions_panel(engine, transaction_ids: list[int], title: str, key:
         st.subheader(title)
         _transactions_dialog_body(engine, transaction_ids, title, key)
         return
-    marker = (key, tuple(sorted(transaction_ids)))
+    ids = tuple(sorted(int(t) for t in transaction_ids))
+    marker = (key, ids)
     reopen = st.button("Otworz okno zaznaczonego wiersza", key=f"{key}_reopen")
     if reopen or st.session_state.get("dialog_opened_for") != marker:
         st.session_state["dialog_opened_for"] = marker
-        st.session_state.pop(f"{key}_mode", None)  # nowe okno zaczyna bez wybranej reguly
-        transactions_dialog(engine, transaction_ids, title, key)
+        # osobne klucze widzetow dla kazdej grupy: zaznaczenia z poprzedniego okna nie przechodza dalej
+        dialog_key = f"{key}{zlib.crc32(repr(ids).encode())}"
+        st.session_state.pop(f"{dialog_key}_mode", None)  # nowe okno zaczyna bez wybranej reguly
+        transactions_dialog(engine, list(ids), title, dialog_key)
 
 
 GROUPED_SETTINGS_KEY = "grouped.settings"
@@ -711,6 +715,7 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
         "Kliknij pole na poczatku wiersza, aby otworzyc okno grupy."
     )
     candidates = []
+    rendered: set[str] = set()
     for cat_group, items in tree:
         tx_count = sum(len(part) for _, part, _ in items)
         total = sum(part.amount.sum() for _, part, _ in items)
@@ -723,6 +728,7 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
                 )
                 if not opened:
                     continue
+                rendered.add(branch_key)
                 selection = st.dataframe(
                     styled(groups[key_cols + TREE_VIEW_COLUMNS], ["Suma"], currency),
                     hide_index=True,
@@ -735,16 +741,26 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
                 )
                 rows = selection.selection.rows if selection else []
                 if rows:
-                    candidates.append((category, groups.iloc[rows[0]]))
-    if not candidates:
-        st.session_state.pop("dialog_opened_for", None)
-        return
-    # najnowsze zaznaczenie = to, dla ktorego okno nie bylo jeszcze otwarte
-    opened_for = st.session_state.get("dialog_opened_for")
-    category, group = next(
-        (c for c in candidates if ("grp", tuple(sorted(int(t) for t in c[1].transaction_ids))) != opened_for),
-        candidates[0],
+                    group = groups.iloc[rows[0]]
+                    candidates.append((branch_key, tuple(sorted(int(t) for t in group.transaction_ids)), category, group))
+    # Kazda tabela pamieta swoje zaznaczenie, wiec moze byc kilka zaznaczonych wierszy naraz.
+    # Aktywne jest to zaznaczenie, ktore zmienilo sie od poprzedniego przebiegu strony.
+    # Zaznaczenia tabel zwinietych galezi sa zachowywane, zeby po ich ponownym rozwinieciu
+    # stare zaznaczenie nie zostalo potraktowane jak nowe klikniecie.
+    state, active = resolve_active_selection(
+        st.session_state.get("tree_selections", {}),
+        rendered,
+        {c[0]: c[1] for c in candidates},
+        st.session_state.get("tree_active"),
     )
+    st.session_state["tree_selections"] = state
+    st.session_state["tree_active"] = active
+    chosen = next((c for c in candidates if c[0] == active), None)
+    if chosen is None:
+        st.session_state.pop("dialog_opened_for", None)
+        st.session_state.pop("tree_active", None)
+        return
+    _, _, category, group = chosen
     title = f"{category} › " + " · ".join(str(group[c]) for c in key_cols)
     show_transactions_panel(engine, [int(t) for t in group.transaction_ids], title, "grp")
 

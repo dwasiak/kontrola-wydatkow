@@ -67,3 +67,24 @@ def group_transactions(df: pd.DataFrame, fields: list[str], full_text: bool = Fa
         columns={"Bez_kategorii": "Bez kategorii", "Reguly": "Reguly", "_currency": "Waluta"}
     )
     return result.sort_values(["Liczba", "Suma"], ascending=[False, True]).reset_index(drop=True)
+
+
+def resolve_active_selection(
+    previous: dict, rendered: set, current: dict, active
+) -> tuple[dict, object]:
+    """Ustala, ktore z zaznaczen w kilku tabelach jest aktywne (ostatnio klikniete).
+
+    ``previous`` - zaznaczenia z poprzedniego przebiegu {tabela: wartosc},
+    ``rendered`` - tabele widoczne teraz, ``current`` - ich obecne zaznaczenia,
+    ``active`` - poprzednio aktywna tabela. Zaznaczenia tabel niewidocznych (zwinietych)
+    sa zachowywane, wiec ich ponowne pokazanie nie jest traktowane jak klikniecie.
+    Zwraca (nowy stan, aktywna tabela albo None).
+    """
+    state = {k: v for k, v in previous.items() if k not in rendered}
+    state.update(current)
+    changed = [k for k, v in current.items() if previous.get(k) != v]
+    if changed:
+        active = changed[-1]
+    if active not in current:
+        active = None
+    return state, active
