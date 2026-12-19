@@ -668,8 +668,85 @@ def _save_grouped_settings(engine) -> None:
             "fields": st.session_state.get("grp_fields", ["counterparty"]),
             "full_text": bool(st.session_state.get("grp_full")),
             "only_uncategorized": bool(st.session_state.get("grp_uncat")),
+            "category_tree": bool(st.session_state.get("grp_tree")),
         },
     )
+
+
+TREE_VIEW_COLUMNS = ["Suma", "Liczba", "Pierwsza", "Ostatnia", "Reguly", "Bez kategorii"]
+GROUP_COLUMN_CONFIG = {
+    "Pierwsza": st.column_config.DateColumn(format="DD.MM.YYYY"),
+    "Ostatnia": st.column_config.DateColumn(format="DD.MM.YYYY"),
+    "Reguly": st.column_config.NumberColumn("Reguly", help="Ile roznych regul skategoryzowalo transakcje grupy"),
+    "Kategorie": st.column_config.NumberColumn("Kategorie", help="Ile roznych kategorii maja transakcje grupy"),
+    "Kategoria": st.column_config.TextColumn("Kategoria", help="Wypelniona, gdy cala grupa ma jedna kategorie"),
+}
+
+
+def build_category_tree(data: pd.DataFrame, fields: list[str], full_text: bool, only_uncat: bool):
+    """Grupa kategorii -> kategoria -> grupy transakcji (te same grupowania co w widoku plaskim)."""
+    tree: dict[str, list[tuple[str, pd.DataFrame, pd.DataFrame]]] = {}
+    for (cat_group, category), part in data.groupby(["category_group", "category"], sort=False):
+        groups = group_transactions(part, fields, full_text=full_text)
+        if only_uncat:
+            groups = groups[groups["Bez kategorii"] > 0]
+        if not groups.empty:
+            tree.setdefault(cat_group, []).append((category, part, groups))
+
+    def weight(items):
+        return -abs(sum(part.amount.sum() for _, part, _ in items))
+
+    ordered = sorted(tree.items(), key=lambda kv: (kv[0] != UNCATEGORIZED, weight(kv[1])))
+    return [(cg, sorted(items, key=lambda it: -abs(it[1].amount.sum()))) for cg, items in ordered]
+
+
+def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency: str) -> None:
+    key_cols = [GROUP_FIELDS[f][2] for f in fields]
+    tree = build_category_tree(data, fields, st.session_state["grp_full"], st.session_state["grp_uncat"])
+    if not tree:
+        st.info("Brak grup do pokazania.")
+        return
+    st.caption(
+        "Rozwin grupe kategorii, a potem zaznacz kategorie, aby zobaczyc jej grupy transakcji. "
+        "Kliknij pole na poczatku wiersza, aby otworzyc okno grupy."
+    )
+    candidates = []
+    for cat_group, items in tree:
+        tx_count = sum(len(part) for _, part, _ in items)
+        total = sum(part.amount.sum() for _, part, _ in items)
+        with st.expander(f"**{cat_group}** · {len(items)} kat. · {tx_count} transakcji · {money(total, currency)}"):
+            for category, part, groups in items:
+                branch_key = f"tree_open_{cat_group}_{category}"
+                opened = st.checkbox(
+                    f"{category} · {len(groups)} grup · {len(part)} transakcji · {money(part.amount.sum(), currency)}",
+                    key=branch_key,
+                )
+                if not opened:
+                    continue
+                selection = st.dataframe(
+                    styled(groups[key_cols + TREE_VIEW_COLUMNS], ["Suma"], currency),
+                    hide_index=True,
+                    use_container_width=True,
+                    height=min(400, 38 + 35 * len(groups)),
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    key=table_key(f"tree_tbl_{cat_group}_{category}"),
+                    column_config=GROUP_COLUMN_CONFIG,
+                )
+                rows = selection.selection.rows if selection else []
+                if rows:
+                    candidates.append((category, groups.iloc[rows[0]]))
+    if not candidates:
+        st.session_state.pop("dialog_opened_for", None)
+        return
+    # najnowsze zaznaczenie = to, dla ktorego okno nie bylo jeszcze otwarte
+    opened_for = st.session_state.get("dialog_opened_for")
+    category, group = next(
+        (c for c in candidates if ("grp", tuple(sorted(int(t) for t in c[1].transaction_ids))) != opened_for),
+        candidates[0],
+    )
+    title = f"{category} › " + " · ".join(str(group[c]) for c in key_cols)
+    show_transactions_panel(engine, [int(t) for t in group.transaction_ids], title, "grp")
 
 
 def page_grouped():
@@ -686,6 +763,7 @@ def page_grouped():
     st.session_state.setdefault("grp_fields", [f for f in saved.get("fields", ["counterparty"]) if f in GROUP_FIELDS])
     st.session_state.setdefault("grp_full", bool(saved.get("full_text", False)))
     st.session_state.setdefault("grp_uncat", bool(saved.get("only_uncategorized", True)))
+    st.session_state.setdefault("grp_tree", bool(saved.get("category_tree", False)))
 
     c1, c2, c3 = st.columns([3, 2, 2])
     fields = c1.multiselect(
@@ -701,7 +779,13 @@ def page_grouped():
         period = date_filter("grp_period", df, default_days=None)
     with c3:
         search = st.text_input("Szukaj", placeholder="kontrahent, opis, IBAN")
-    t1, t2 = st.columns(2)
+    t1, t2, t3 = st.columns(3)
+    t3.toggle(
+        "Drzewo kategorii", key="grp_tree",
+        on_change=_save_grouped_settings, args=(engine,),
+        help="Dodatkowo grupuje po grupie kategorii i kategorii, z rozwijanymi galeziami. "
+        "Grupowanie wybrane powyzej dziala dalej wewnatrz kazdej kategorii.",
+    )
     t1.toggle(
         "Tylko grupy z nieskategoryzowanymi transakcjami", key="grp_uncat",
         on_change=_save_grouped_settings, args=(engine,),
@@ -722,6 +806,10 @@ def page_grouped():
             data.counterparty_name.fillna("") + " " + data.purpose.fillna("") + " " + data.counterparty_iban.fillna("")
         ).str.lower()
         data = data[hay.str.contains(search.lower(), regex=False)]
+    currency = _mode(data.currency) or "EUR"
+    if st.session_state["grp_tree"]:
+        render_category_tree(engine, data, fields, currency)
+        return
     groups = group_transactions(data, fields, full_text=st.session_state["grp_full"])
     if st.session_state["grp_uncat"]:
         groups = groups[groups["Bez kategorii"] > 0]
@@ -735,7 +823,6 @@ def page_grouped():
     view_cols = key_cols + [
         "Suma", "Liczba", "Pierwsza", "Ostatnia", "Reguly", "Kategorie", "Bez kategorii", "Kategoria", "Grupa kategorii",
     ]
-    currency = _mode(data.currency) or "EUR"
     selection = st.dataframe(
         styled(groups[view_cols], ["Suma"], currency),
         hide_index=True,
@@ -744,13 +831,7 @@ def page_grouped():
         on_select="rerun",
         selection_mode="single-row",
         key=table_key("grp_table"),
-        column_config={
-            "Pierwsza": st.column_config.DateColumn(format="DD.MM.YYYY"),
-            "Ostatnia": st.column_config.DateColumn(format="DD.MM.YYYY"),
-            "Reguly": st.column_config.NumberColumn("Reguly", help="Ile roznych regul skategoryzowalo transakcje grupy"),
-            "Kategorie": st.column_config.NumberColumn("Kategorie", help="Ile roznych kategorii maja transakcje grupy"),
-            "Kategoria": st.column_config.TextColumn("Kategoria", help="Wypelniona, gdy cala grupa ma jedna kategorie"),
-        },
+        column_config=GROUP_COLUMN_CONFIG,
     )
     rows = selection.selection.rows if selection else []
     if not rows:
