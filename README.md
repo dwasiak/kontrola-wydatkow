@@ -19,7 +19,8 @@ SQL Server Express, analiza w aplikacji i w Power BI Desktop.
   otwiera sie okno z jej transakcjami (z kategoria kazdej z nich), w ktorym tworzysz nowa
   regule albo edytujesz istniejaca - dla calej grupy lub jednej transakcji.
   Przelacznik **Drzewo kategorii** dodaje rozwijane poziomy: grupa kategorii -> kategoria ->
-  grupy transakcji (wedlug tego samego grupowania).
+  grupy transakcji (wedlug tego samego grupowania). Rozwinieta kategoria ma zakladki
+  **Grupy transakcji** i **Reguly** (reguly uzyte w tej kategorii; klikniecie otwiera edycje).
 - **Transakcje** - lista z reczna kategoria i notatka; pole "Regula ›" otwiera okno reguly
   dla pojedynczej transakcji.
 - **Analiza** - wydatki i wplywy miesiecznie, struktura wydatkow wedlug grup i kategorii,

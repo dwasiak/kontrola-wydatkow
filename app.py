@@ -711,8 +711,8 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
         st.info("Brak grup do pokazania.")
         return
     st.caption(
-        "Rozwin grupe kategorii, a potem zaznacz kategorie, aby zobaczyc jej grupy transakcji. "
-        "Kliknij pole na poczatku wiersza, aby otworzyc okno grupy."
+        "Rozwin grupe kategorii, a potem zaznacz kategorie, aby zobaczyc jej grupy transakcji i reguly. "
+        "Kliknij pole na poczatku wiersza, aby otworzyc okno grupy albo reguly."
     )
     candidates = []
     rendered: set[str] = set()
@@ -728,21 +728,55 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
                 )
                 if not opened:
                     continue
-                rendered.add(branch_key)
-                selection = st.dataframe(
-                    styled(groups[key_cols + TREE_VIEW_COLUMNS], ["Suma"], currency),
-                    hide_index=True,
-                    use_container_width=True,
-                    height=min(400, 38 + 35 * len(groups)),
-                    on_select="rerun",
-                    selection_mode="single-row",
-                    key=table_key(f"tree_tbl_{cat_group}_{category}"),
-                    column_config=GROUP_COLUMN_CONFIG,
-                )
-                rows = selection.selection.rows if selection else []
-                if rows:
-                    group = groups.iloc[rows[0]]
-                    candidates.append((branch_key, tuple(sorted(int(t) for t in group.transaction_ids)), category, group))
+                rendered.update({f"{branch_key}#g", f"{branch_key}#r"})
+                tab_groups, tab_rules = st.tabs(["Grupy transakcji", "Reguly"])
+                with tab_groups:
+                    selection = st.dataframe(
+                        styled(groups[key_cols + TREE_VIEW_COLUMNS], ["Suma"], currency),
+                        hide_index=True,
+                        use_container_width=True,
+                        height=min(400, 38 + 35 * len(groups)),
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key=table_key(f"tree_tbl_{cat_group}_{category}"),
+                        column_config=GROUP_COLUMN_CONFIG,
+                    )
+                    rows = selection.selection.rows if selection else []
+                    if rows:
+                        group = groups.iloc[rows[0]]
+                        ids = tuple(sorted(int(t) for t in group.transaction_ids))
+                        candidates.append((f"{branch_key}#g", ids, "group", (category, group)))
+                with tab_rules:
+                    rules = category_rules(engine, part, category)
+                    if rules.empty:
+                        st.caption("Zadna regula nie kategoryzuje transakcji tej kategorii i zadna jej nie przypisuje.")
+                        continue
+                    st.caption(
+                        "Reguly, ktore skategoryzowaly transakcje tej kategorii, oraz reguly przypisujace te "
+                        "kategorie. Kliknij pole na poczatku wiersza, aby edytowac lub usunac regule."
+                    )
+                    rule_sel = st.dataframe(
+                        rules,
+                        hide_index=True,
+                        use_container_width=True,
+                        height=min(400, 38 + 35 * len(rules)),
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key=table_key(f"tree_rules_{cat_group}_{category}"),
+                        column_config={
+                            "Aktywna": st.column_config.CheckboxColumn("Aktywna"),
+                            "W tej kategorii": st.column_config.NumberColumn(
+                                "W tej kategorii", help="Transakcje tej kategorii skategoryzowane ta regula (w wybranym okresie)"
+                            ),
+                            "Wszystkie": st.column_config.NumberColumn(
+                                "Wszystkie", help="Wszystkie transakcje skategoryzowane ta regula"
+                            ),
+                        },
+                    )
+                    rule_rows = rule_sel.selection.rows if rule_sel else []
+                    if rule_rows:
+                        rid = int(rules.iloc[rule_rows[0]].ID)
+                        candidates.append((f"{branch_key}#r", ("rule", rid), "rule", rid))
     # Kazda tabela pamieta swoje zaznaczenie, wiec moze byc kilka zaznaczonych wierszy naraz.
     # Aktywne jest to zaznaczenie, ktore zmienilo sie od poprzedniego przebiegu strony.
     # Zaznaczenia tabel zwinietych galezi sa zachowywane, zeby po ich ponownym rozwinieciu
@@ -760,9 +794,65 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
         st.session_state.pop("dialog_opened_for", None)
         st.session_state.pop("tree_active", None)
         return
-    _, _, category, group = chosen
+    _, _, kind, payload = chosen
+    if kind == "rule":
+        open_rule_panel(engine, payload)
+        return
+    category, group = payload
     title = f"{category} › " + " · ".join(str(group[c]) for c in key_cols)
     show_transactions_panel(engine, [int(t) for t in group.transaction_ids], title, "grp")
+
+
+def category_rules(engine, part: pd.DataFrame, category: str) -> pd.DataFrame:
+    """Reguly uzyte w transakcjach kategorii oraz reguly, ktore te kategorie przypisuja."""
+    _, by_id, by_name, _ = category_maps(engine)
+    used = part.loc[part.manual_category_id.isna() & part.rule_id.notna(), "rule_id"].astype(int).value_counts()
+    rules = repo.list_rules(engine)
+    target = by_name.get(category)
+    rules = rules[rules.rule_id.isin(used.index) | (rules.category_id == target)]
+    if rules.empty:
+        return pd.DataFrame()
+    totals = repo.rule_transaction_counts(engine)
+    conditions = rules.apply(
+        lambda r: "; ".join(
+            f"{label}: {r[col]}"
+            for col, label in (
+                ("counterparty_keywords", "kontrahent"),
+                ("counterparty_ibans", "IBAN"),
+                ("purpose_keywords", "opis"),
+                ("any_text_keywords", "kontrahent/opis"),
+                ("booking_text_keywords", "typ"),
+            )
+            if isinstance(r[col], str) and r[col].strip()
+        ),
+        axis=1,
+    )
+    return pd.DataFrame(
+        {
+            "ID": rules.rule_id.astype(int),
+            "Priorytet": rules.priority,
+            "Nazwa": rules.name,
+            "Aktywna": rules.is_active.astype(bool),
+            "Kategoria reguly": rules.category_id.map(by_id),
+            "W tej kategorii": rules.rule_id.map(used).fillna(0).astype(int),
+            "Wszystkie": rules.rule_id.map(totals).fillna(0).astype(int),
+            "Warunki": conditions,
+        }
+    ).sort_values(["Priorytet", "ID"])
+
+
+def open_rule_panel(engine, rule_id: int) -> None:
+    """Okno edycji reguly (albo panel pod drzewem w starszym Streamlit)."""
+    if DIALOG is None:
+        st.subheader("Edycja reguly")
+        _rule_edit_body(engine, rule_id)
+        return
+    marker = ("rule", rule_id)
+    if st.button("Otworz okno zaznaczonej reguly", key="tree_rule_reopen"):
+        st.session_state["dialog_opened_for"] = marker
+        rule_edit_dialog(engine, rule_id)
+        return
+    open_dialog_once(marker, rule_edit_dialog, engine, rule_id)
 
 
 def page_grouped():
