@@ -21,6 +21,8 @@ SQL Server Express, analiza w aplikacji i w Power BI Desktop.
   Przelacznik **Drzewo kategorii** dodaje rozwijane poziomy: grupa kategorii -> kategoria ->
   grupy transakcji (wedlug tego samego grupowania). Rozwinieta kategoria ma zakladki
   **Grupy transakcji** i **Reguly** (reguly uzyte w tej kategorii; klikniecie otwiera edycje).
+- Pole **Kategoria** w formularzu reguly otwiera wyskakujaca liste kategorii z wyszukiwaniem
+  i dodawaniem nowej kategorii (Streamlit nie pozwala otworzyc okna z innego okna).
 - **Transakcje** - lista z reczna kategoria i notatka; pole "Regula ›" otwiera okno reguly
   dla pojedynczej transakcji.
 - **Analiza** - wydatki i wplywy miesiecznie, struktura wydatkow wedlug grup i kategorii,

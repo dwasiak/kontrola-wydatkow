@@ -14,6 +14,7 @@ import streamlit as st
 
 from kontrola_wydatkow import repository as repo
 from kontrola_wydatkow.db import initialize
+from kontrola_wydatkow.categorization import normalize_text
 from kontrola_wydatkow.formatting import format_amount, format_number, parse_amount
 from kontrola_wydatkow.grouping import GROUP_FIELDS, group_transactions, resolve_active_selection
 from kontrola_wydatkow.importer import import_statement
@@ -948,7 +949,6 @@ def page_grouped():
     show_transactions_panel(engine, [int(t) for t in group.transaction_ids], title, "grp")
 
 
-NEW_CATEGORY = "+ Nowa kategoria..."
 COPY_SETTINGS_KEY = "uncategorized.copy_fields"
 # pole -> (etykieta checkboxa, domyslnie zaznaczone)
 COPY_FIELDS = {
@@ -967,6 +967,100 @@ def _save_copy_fields(engine) -> None:
         COPY_SETTINGS_KEY,
         {field: bool(st.session_state.get(f"copy_{field}")) for field in COPY_FIELDS},
     )
+
+
+def _popover(label: str, key: str):
+    """Wyskakujacy panel (st.popover); w starszym Streamlit zwykly rozwijany panel."""
+    if hasattr(st, "popover"):
+        try:
+            return st.popover(label, use_container_width=True, key=key)
+        except TypeError:  # wersja bez parametru key
+            return st.popover(label, use_container_width=True)
+    return st.expander(label)
+
+
+def _pick_category(state_key: str, name: str) -> None:
+    st.session_state[state_key] = name
+
+
+def _add_category(engine, key: str, state_key: str) -> None:
+    """Callback: dodaje kategorie przed przebiegiem strony, wiec okno dialogowe sie nie zamyka."""
+    name = (st.session_state.get(f"{key}_ncn") or "").strip()
+    group = st.session_state.get(f"{key}_ncg")
+    kind = st.session_state.get(f"{key}_nck")
+    try:
+        repo.add_category(engine, name=name, category_group=name if group == "(taka jak nazwa)" else group, kind=kind)
+    except ValueError as exc:
+        st.session_state[f"{key}_ncmsg"] = ("error", str(exc))
+        return
+    st.session_state[state_key] = name
+    st.session_state[f"{key}_ncmsg"] = ("ok", f"Dodano i wybrano kategorie '{name}'.")
+
+
+def category_picker(engine, key: str, current: str | None = None, default_kind: str = "wydatek") -> str | None:
+    """Wybor kategorii w osobnym okienku z wyszukiwaniem i dodawaniem nowej kategorii.
+
+    Streamlit nie pozwala otworzyc okna dialogowego z innego okna, dlatego lista kategorii
+    otwiera sie jako wyskakujacy panel (popover) nad formularzem.
+    Zwraca nazwe wybranej kategorii (albo None, gdy zadna nie jest wybrana).
+    """
+    cats, _, _, active_names = category_maps(engine)
+    state_key = f"{key}_picked"
+    if state_key not in st.session_state:
+        st.session_state[state_key] = current or (active_names[0] if active_names else None)
+    chosen = st.session_state[state_key]
+    if chosen is not None and chosen not in set(cats.name):
+        chosen = st.session_state[state_key] = active_names[0] if active_names else None
+
+    info = cats.set_index("name")
+    if chosen is not None:
+        st.markdown(
+            f"Kategoria: **{chosen}** "
+            f"<span style='opacity:0.6'>({info.at[chosen, 'category_group']}, {info.at[chosen, 'kind']})</span>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown("Kategoria: **nie wybrano**")
+
+    with _popover("Zmien kategorie...", key=f"{key}_pop"):
+        search = st.text_input(
+            "Szukaj kategorii", key=f"{key}_search", placeholder="np. zakupy, czynsz, dzieci",
+            help="Szuka w nazwie kategorii i w nazwie grupy",
+        )
+        listed = cats[cats.is_active.astype(bool) | (cats.name == chosen)]
+        if search.strip():
+            needle = normalize_text(search)
+            hay = (listed.name + " " + listed.category_group).map(normalize_text)
+            listed = listed[hay.str.contains(needle, regex=False)]
+        if listed.empty:
+            st.caption("Brak pasujacych kategorii. Mozesz dodac nowa ponizej.")
+        for group, items in listed.sort_values(["category_group", "name"]).groupby("category_group", sort=False):
+            st.caption(group)
+            for name in items.name:
+                st.button(
+                    ("✓ " if name == chosen else "") + name,
+                    key=f"{key}_opt_{name}",
+                    use_container_width=True,
+                    type="primary" if name == chosen else "secondary",
+                    on_click=_pick_category,
+                    args=(state_key, name),
+                )
+
+        st.divider()
+        st.markdown("**Dodaj kategorie**")
+        groups_list = sorted(cats.category_group.unique())
+        st.text_input("Nazwa nowej kategorii", key=f"{key}_ncn")
+        c1, c2 = st.columns(2)
+        c1.selectbox("Grupa", groups_list + ["(taka jak nazwa)"], index=len(groups_list), key=f"{key}_ncg")
+        kinds = list(repo.CATEGORY_KINDS)
+        c2.selectbox("Rodzaj", kinds, index=kinds.index(default_kind) if default_kind in kinds else 0,
+                     key=f"{key}_nck")
+        st.button("Dodaj i wybierz", key=f"{key}_ncadd", on_click=_add_category,
+                  args=(engine, key, state_key))
+        msg = st.session_state.pop(f"{key}_ncmsg", None)
+        if msg:
+            (st.error if msg[0] == "error" else st.success)(msg[1])
+    return st.session_state[state_key]
 
 
 def render_rule_builder(engine, src: dict, key: str) -> None:
@@ -1025,23 +1119,7 @@ def render_rule_builder(engine, src: dict, key: str) -> None:
             st.warning("Zaznacz i wypelnij co najmniej jedno z pol: kontrahent, IBAN, typ operacji albo opis.")
 
         st.markdown("**Kategoria i regula**")
-        options = [NEW_CATEGORY] + active_names
-        category = st.selectbox("Kategoria", options, index=1 if active_names else 0, key=f"cat_{key}")
-        new_category = None
-        if category == NEW_CATEGORY:
-            n1, n2, n3 = st.columns(3)
-            groups_list = sorted(cats.category_group.unique())
-            new_category = {
-                "name": n1.text_input("Nazwa nowej kategorii", key=f"ncn_{key}"),
-                "category_group": n2.selectbox(
-                    "Grupa", groups_list + ["(taka jak nazwa)"], index=len(groups_list), key=f"ncg_{key}"
-                ),
-                "kind": n3.selectbox(
-                    "Rodzaj", list(repo.CATEGORY_KINDS), index=0 if is_expense else 1, key=f"nck_{key}"
-                ),
-            }
-            if new_category["category_group"] == "(taka jak nazwa)":
-                new_category["category_group"] = new_category["name"]
+        category = category_picker(engine, f"cat_{key}", default_kind="wydatek" if is_expense else "przychod")
         r1, r2 = st.columns([3, 1])
         rule["name"] = r1.text_input(
             "Nazwa reguly",
@@ -1051,7 +1129,7 @@ def render_rule_builder(engine, src: dict, key: str) -> None:
         rule["priority"] = int(r2.number_input("Priorytet", value=100, step=10, key=f"prio_{key}",
                                                help="Nizszy = wazniejszy"))
 
-    rule["category_id"] = by_name.get(category, 0)
+    rule["category_id"] = category_maps(engine)[2].get(category, 0)
     matches = repo.preview_rule_matches(engine, rule)
     already = matches[matches.category != UNCATEGORIZED]
     st.write(
@@ -1075,8 +1153,6 @@ def render_rule_builder(engine, src: dict, key: str) -> None:
     )
     if st.button("Zapisz regule i przelicz kategorie", type="primary", disabled=matches.empty, key=f"save_{key}"):
         try:
-            if new_category is not None:
-                rule["category_id"] = repo.add_category(engine, **new_category)
             repo.add_rule(engine, **rule)
         except ValueError as exc:
             st.error(str(exc))
@@ -1084,7 +1160,6 @@ def render_rule_builder(engine, src: dict, key: str) -> None:
         stats = repo.recategorize(engine)
         finish_dialog(
             f"Zapisano regule '{rule['name']}'"
-            + (f" i kategorie '{new_category['name']}'" if new_category else "")
             + f". Bez kategorii zostalo {stats.uncategorized} transakcji."
         )
 
@@ -1140,26 +1215,7 @@ def _rule_edit_body(engine, rule_id: int | None, preview_expanded: bool = True) 
     n3.write("")
     is_active = n3.checkbox("Aktywna", value=bool(current.get("is_active", True)), key=f"{k}_active")
 
-    current_cat = by_id.get(current.get("category_id"))
-    options = [NEW_CATEGORY] + active_names
-    if current_cat and current_cat not in options:
-        options.append(current_cat)  # kategoria nieaktywna, ale nadal przypisana
-    category = st.selectbox(
-        "Kategoria", options, index=options.index(current_cat) if current_cat else (1 if active_names else 0),
-        key=f"{k}_cat",
-    )
-    new_category = None
-    if category == NEW_CATEGORY:
-        groups_list = sorted(cats.category_group.unique())
-        g1, g2, g3 = st.columns(3)
-        new_category = {
-            "name": g1.text_input("Nazwa nowej kategorii", key=f"{k}_ncn"),
-            "category_group": g2.selectbox("Grupa", groups_list + ["(taka jak nazwa)"], index=len(groups_list),
-                                           key=f"{k}_ncg"),
-            "kind": g3.selectbox("Rodzaj", list(repo.CATEGORY_KINDS), key=f"{k}_nck"),
-        }
-        if new_category["category_group"] == "(taka jak nazwa)":
-            new_category["category_group"] = new_category["name"]
+    category = category_picker(engine, f"{k}_cat", current=by_id.get(current.get("category_id")))
 
     st.markdown("**Warunki** (kilka wartosci oddziel srednikiem; puste pole = brak warunku)")
     w1, w2 = st.columns(2)
@@ -1181,7 +1237,7 @@ def _rule_edit_body(engine, rule_id: int | None, preview_expanded: bool = True) 
     rule = {
         "rule_id": rule_id,
         "name": name,
-        "category_id": by_name.get(category, 0),
+        "category_id": category_maps(engine)[2].get(category, 0),
         "priority": int(priority),
         "is_active": is_active,
         **fields,
@@ -1218,8 +1274,6 @@ def _rule_edit_body(engine, rule_id: int | None, preview_expanded: bool = True) 
     b1, b2, b3 = st.columns([2, 2, 1])
     if b1.button("Zapisz i przelicz kategorie", type="primary", key=f"{k}_save"):
         try:
-            if new_category is not None:
-                rule["category_id"] = repo.add_category(engine, **new_category)
             repo.save_rules(engine, pd.DataFrame([rule]))
         except ValueError as exc:
             st.error(str(exc))
@@ -1227,7 +1281,6 @@ def _rule_edit_body(engine, rule_id: int | None, preview_expanded: bool = True) 
         stats = repo.recategorize(engine)
         _close_rules_dialog(
             f"Zapisano regule '{name}'"
-            + (f" i kategorie '{new_category['name']}'" if new_category else "")
             + f". Zmieniono kategorie {stats.changed} transakcji; bez kategorii: {stats.uncategorized}."
         )
     if rule_id is not None:
