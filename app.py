@@ -1388,12 +1388,24 @@ def page_rules():
             "miedzy wlasnymi kontami). Domyslnie nie sa liczone w analizie. Kategorii uzywanych "
             "w transakcjach nie usuwa sie - wystarczy je wylaczyc."
         )
+        cat_search = st.text_input(
+            "Szukaj kategorii", key="cats_search", placeholder="Szukaj we wszystkich kolumnach: nazwa, grupa, rodzaj, ID...",
+            label_visibility="collapsed",
+        )
+        shown_cats = cats
+        if cat_search.strip():
+            needle = normalize_text(cat_search)
+            haystack = cats.astype(str).agg(" ".join, axis=1).map(normalize_text)
+            shown_cats = cats[haystack.str.contains(needle, regex=False)]
+            st.caption(f"Pasuje {len(shown_cats)} z {len(cats)} kategorii.")
+        st.caption("Kliknij naglowek kolumny, aby posortowac. Nowa kategorie dodasz formularzem "
+                   "\"Dodaj kategorie\" powyzej.")
         edited_cats = st.data_editor(
-            cats,
-            num_rows="dynamic",
+            shown_cats,
+            num_rows="fixed",  # przy "dynamic" Streamlit wylacza sortowanie kolumn
             hide_index=True,
             use_container_width=True,
-            key="cats_editor",
+            key=f"cats_editor_{zlib.crc32(cat_search.strip().encode())}",
             column_config={
                 "category_id": st.column_config.NumberColumn("ID", disabled=True),
                 "name": st.column_config.TextColumn("Nazwa", required=True),
