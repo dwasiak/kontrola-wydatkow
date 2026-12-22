@@ -417,6 +417,27 @@ def suggested_keyword(name, max_words: int = 3) -> str:
     return " ".join(words[:max_words])
 
 
+GROUP_SAME_AS_NAME = "(taka jak nazwa)"
+
+
+def group_select(container, groups: list[str], key: str | None = None) -> str | None:
+    """Pole grupy kategorii: wyszukiwanie po wpisaniu i mozliwosc wpisania nowej grupy.
+
+    Zwraca nazwe grupy albo None (= grupa taka jak nazwa kategorii).
+    W starszym Streamlit (bez accept_new_options) pokazuje liste i osobne pole na nowa grupe.
+    """
+    try:
+        return container.selectbox(
+            "Grupa", groups, index=None, key=key, accept_new_options=True,
+            placeholder="Szukaj lub wpisz nowa (puste = taka jak nazwa)",
+            help="Zacznij pisac, aby wyszukac grupe. Nazwa, ktorej nie ma na liscie, utworzy nowa grupe.",
+        )
+    except TypeError:
+        picked = container.selectbox("Grupa", [GROUP_SAME_AS_NAME] + groups, key=key)
+        new = container.text_input("Albo nowa grupa", key=f"{key}_new" if key else None)
+        return new.strip() or (None if picked == GROUP_SAME_AS_NAME else picked)
+
+
 def render_add_category_form(engine, key: str, expanded: bool = False) -> None:
     """Formularz dodawania kategorii (uzywany na kilku stronach)."""
     cats = repo.list_categories(engine)
@@ -425,13 +446,12 @@ def render_add_category_form(engine, key: str, expanded: bool = False) -> None:
         with st.form(f"add_category_{key}", clear_on_submit=True):
             c1, c2, c3, c4 = st.columns([3, 2, 2, 1])
             name = c1.text_input("Nazwa kategorii")
-            group = c2.selectbox("Grupa", ["(nowa grupa = nazwa)"] + groups_list)
+            group = group_select(c2, groups_list)
             kind = c3.selectbox("Rodzaj", list(repo.CATEGORY_KINDS))
             order = c4.number_input("Kolejnosc", value=100, step=10)
-            new_group = st.text_input("Albo wpisz nazwe nowej grupy (opcjonalnie)")
             submitted = st.form_submit_button("Dodaj kategorie", type="primary")
         if submitted:
-            chosen_group = new_group.strip() or ("" if group.startswith("(") else group)
+            chosen_group = (group or "").strip()
             try:
                 repo.add_category(engine, name, chosen_group, kind, int(order))
             except ValueError as exc:
@@ -986,10 +1006,12 @@ def _pick_category(state_key: str, name: str) -> None:
 def _add_category(engine, key: str, state_key: str) -> None:
     """Callback: dodaje kategorie przed przebiegiem strony, wiec okno dialogowe sie nie zamyka."""
     name = (st.session_state.get(f"{key}_ncn") or "").strip()
-    group = st.session_state.get(f"{key}_ncg")
+    group = (st.session_state.get(f"{key}_ncg_new") or "").strip() or st.session_state.get(f"{key}_ncg")
+    if group == GROUP_SAME_AS_NAME:
+        group = None
     kind = st.session_state.get(f"{key}_nck")
     try:
-        repo.add_category(engine, name=name, category_group=name if group == "(taka jak nazwa)" else group, kind=kind)
+        repo.add_category(engine, name=name, category_group=(group or "").strip() or name, kind=kind)
     except ValueError as exc:
         st.session_state[f"{key}_ncmsg"] = ("error", str(exc))
         return
@@ -1051,7 +1073,7 @@ def category_picker(engine, key: str, current: str | None = None, default_kind: 
         groups_list = sorted(cats.category_group.unique())
         st.text_input("Nazwa nowej kategorii", key=f"{key}_ncn")
         c1, c2 = st.columns(2)
-        c1.selectbox("Grupa", groups_list + ["(taka jak nazwa)"], index=len(groups_list), key=f"{key}_ncg")
+        group_select(c1, groups_list, key=f"{key}_ncg")
         kinds = list(repo.CATEGORY_KINDS)
         c2.selectbox("Rodzaj", kinds, index=kinds.index(default_kind) if default_kind in kinds else 0,
                      key=f"{key}_nck")

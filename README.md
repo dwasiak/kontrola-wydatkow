@@ -23,6 +23,7 @@ SQL Server Express, analiza w aplikacji i w Power BI Desktop.
   **Grupy transakcji** i **Reguly** (reguly uzyte w tej kategorii; klikniecie otwiera edycje).
 - Pole **Kategoria** w formularzu reguly otwiera wyskakujaca liste kategorii z wyszukiwaniem
   i dodawaniem nowej kategorii (Streamlit nie pozwala otworzyc okna z innego okna).
+  Pole **Grupa** przy dodawaniu kategorii wyszukuje grupy po wpisaniu i pozwala wpisac nowa.
 - **Transakcje** - lista z reczna kategoria i notatka; pole "Regula ›" otwiera okno reguly
   dla pojedynczej transakcji.
 - **Analiza** - wydatki i wplywy miesiecznie, struktura wydatkow wedlug grup i kategorii,
