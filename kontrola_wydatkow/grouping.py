@@ -66,7 +66,9 @@ def group_transactions(df: pd.DataFrame, fields: list[str], full_text: bool = Fa
     result = result.drop(columns=["_category", "_group"]).rename(
         columns={"Bez_kategorii": "Bez kategorii", "Reguly": "Reguly", "_currency": "Waluta"}
     )
-    return result.sort_values(["Liczba", "Suma"], ascending=[False, True]).reset_index(drop=True)
+    # Domyslnie najwieksze kwoty (wydatki i wplywy) na gorze.
+    order = result.Suma.abs().sort_values(ascending=False, kind="stable").index
+    return result.loc[order].reset_index(drop=True)
 
 
 def resolve_active_selection(

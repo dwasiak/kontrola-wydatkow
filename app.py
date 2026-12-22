@@ -725,6 +725,26 @@ def build_category_tree(data: pd.DataFrame, fields: list[str], full_text: bool, 
     return [(cg, sorted(items, key=lambda it: -abs(it[1].amount.sum()))) for cg, items in ordered]
 
 
+def _keep_expander_state() -> None:
+    """Pusty callback: dzieki niemu Streamlit zapamietuje stan rozwiniecia w session_state."""
+
+
+def stable_expander(label: str, key: str):
+    """Rozwijany panel, ktory nie zwija sie, gdy zmieni sie jego etykieta (np. sumy po nowej regule).
+
+    Streamlit rozpoznaje panel po etykiecie, wiec zmiana liczb w naglowku go zwijala.
+    Nowsze wersje (z parametrem key) zapamietuja stan po kluczu; w starszych etykieta
+    zawiera tylko stala nazwe, a liczby sa pokazane w srodku.
+    """
+    try:
+        return st.expander(label, key=key, on_change=_keep_expander_state)
+    except TypeError:
+        name = label.split(" · ")[0]
+        box = st.expander(name)
+        box.caption(label.replace(name + " · ", "", 1))
+        return box
+
+
 def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency: str) -> None:
     key_cols = [GROUP_FIELDS[f][2] for f in fields]
     tree = build_category_tree(data, fields, st.session_state["grp_full"], st.session_state["grp_uncat"])
@@ -740,7 +760,10 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
     for cat_group, items in tree:
         tx_count = sum(len(part) for _, part, _ in items)
         total = sum(part.amount.sum() for _, part, _ in items)
-        with st.expander(f"**{cat_group}** · {len(items)} kat. · {tx_count} transakcji · {money(total, currency)}"):
+        with stable_expander(
+            f"**{cat_group}** · {len(items)} kat. · {tx_count} transakcji · {money(total, currency)}",
+            f"tree_exp_{cat_group}",
+        ):
             for category, part, groups in items:
                 branch_key = f"tree_open_{cat_group}_{category}"
                 opened = st.checkbox(

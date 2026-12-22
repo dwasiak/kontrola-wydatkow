@@ -79,3 +79,11 @@ def test_resolve_active_selection():
     # odznaczenie aktywnego wiersza
     state, active = r(state, {"kg", "kr"}, {"kg": (1,)}, active)
     assert active is None
+
+
+def test_groups_sorted_by_largest_amount():
+    df = frame()
+    df.loc[3, "amount"] = 50.0  # wplyw wiekszy od kazdego wydatku
+    g = group_transactions(df, ["counterparty"])
+    assert g.Suma.iloc[0] == 50.0
+    assert list(g.Suma.abs()) == sorted(g.Suma.abs(), reverse=True)
