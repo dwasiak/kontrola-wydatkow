@@ -417,50 +417,81 @@ def suggested_keyword(name, max_words: int = 3) -> str:
     return " ".join(words[:max_words])
 
 
-GROUP_SAME_AS_NAME = "(taka jak nazwa)"
+def resolve_group(query: str | None, groups: list[str]) -> str | None:
+    """Wpisana grupa -> istniejaca grupa (bez wzgledu na wielkosc liter/umlauty), nowa nazwa albo None."""
+    query = (query or "").strip()
+    if not query:
+        return None
+    needle = normalize_text(query)
+    return next((g for g in groups if normalize_text(g) == needle), query)
 
 
-def group_select(container, groups: list[str], key: str | None = None) -> str | None:
-    """Pole grupy kategorii: wyszukiwanie po wpisaniu i mozliwosc wpisania nowej grupy.
+def _set_group(state_key: str, group: str) -> None:
+    st.session_state[state_key] = group
 
-    Zwraca nazwe grupy albo None (= grupa taka jak nazwa kategorii).
-    W starszym Streamlit (bez accept_new_options) pokazuje liste i osobne pole na nowa grupe.
+
+def group_select(groups: list[str], key: str) -> str | None:
+    """Pole grupy kategorii z wyszukiwaniem: wpisz fragment, kliknij pasujaca grupe albo zostaw nowa nazwe.
+
+    Dziala w kazdej wersji Streamlit (bez accept_new_options). Wartosc pola jest w
+    st.session_state[f"{key}_q"]; zwraca nazwe grupy albo None (= taka jak nazwa kategorii).
     """
+    query_key = f"{key}_q"
+    query = st.text_input(
+        "Grupa", key=query_key, placeholder="Wpisz, aby wyszukac grupe albo podac nowa",
+        help="Puste pole = grupa o takiej samej nazwie jak kategoria.",
+    )
+    chosen = resolve_group(query, groups)
+    if chosen is None:
+        st.caption("Grupa: taka jak nazwa kategorii. Wybierz grupe ponizej albo wpisz jej fragment.")
+        matches = groups
+    elif chosen in groups:
+        st.caption(f"Grupa: **{chosen}** (istniejaca)")
+        matches = []
+    else:
+        needle = normalize_text(query)
+        matches = [g for g in groups if needle in normalize_text(g)]
+        st.caption(f"Grupa: **{chosen}** (nowa)" + (" - albo wybierz pasujaca:" if matches else ""))
+    for g in matches[:12]:
+        st.button(g, key=f"{key}_opt_{g}", use_container_width=True, on_click=_set_group, args=(query_key, g))
+    if len(matches) > 12:
+        st.caption(f"... i {len(matches) - 12} wiecej - wpisz dokladniej.")
+    return chosen
+
+
+def _add_category_from_form(engine, key: str, groups: list[str]) -> None:
+    """Callback formularza "Dodaj kategorie" (czysci pola po dodaniu)."""
+    name = (st.session_state.get(f"{key}_name") or "").strip()
+    group = resolve_group(st.session_state.get(f"{key}_grp_q"), groups)
     try:
-        return container.selectbox(
-            "Grupa", groups, index=None, key=key, accept_new_options=True,
-            placeholder="Szukaj lub wpisz nowa (puste = taka jak nazwa)",
-            help="Zacznij pisac, aby wyszukac grupe. Nazwa, ktorej nie ma na liscie, utworzy nowa grupe.",
-        )
-    except TypeError:
-        picked = container.selectbox("Grupa", [GROUP_SAME_AS_NAME] + groups, key=key)
-        new = container.text_input("Albo nowa grupa", key=f"{key}_new" if key else None)
-        return new.strip() or (None if picked == GROUP_SAME_AS_NAME else picked)
+        repo.add_category(engine, name, group or name, st.session_state.get(f"{key}_kind"),
+                          int(st.session_state.get(f"{key}_order") or 100))
+    except ValueError as exc:
+        st.session_state[f"{key}_msg"] = ("error", str(exc))
+        return
+    st.session_state[f"{key}_msg"] = ("ok", f"Dodano kategorie '{name}' w grupie '{group or name}'.")
+    st.session_state[f"{key}_name"] = ""
+    st.session_state[f"{key}_grp_q"] = ""
 
 
 def render_add_category_form(engine, key: str, expanded: bool = False) -> None:
     """Formularz dodawania kategorii (uzywany na kilku stronach)."""
     cats = repo.list_categories(engine)
     groups_list = sorted(cats.category_group.unique())
+    k = f"addcat_{key}"
     with st.expander("Dodaj kategorie", expanded=expanded):
-        with st.form(f"add_category_{key}", clear_on_submit=True):
-            c1, c2, c3, c4 = st.columns([3, 2, 2, 1])
-            name = c1.text_input("Nazwa kategorii")
-            group = group_select(c2, groups_list)
-            kind = c3.selectbox("Rodzaj", list(repo.CATEGORY_KINDS))
-            order = c4.number_input("Kolejnosc", value=100, step=10)
-            submitted = st.form_submit_button("Dodaj kategorie", type="primary")
-        if submitted:
-            chosen_group = (group or "").strip()
-            try:
-                repo.add_category(engine, name, chosen_group, kind, int(order))
-            except ValueError as exc:
-                st.error(str(exc))
-            else:
-                st.session_state["category_added_msg"] = f"Dodano kategorie '{name.strip()}'."
-                st.rerun()
-    if msg := st.session_state.pop("category_added_msg", None):
-        st.success(msg)
+        c1, c2 = st.columns([3, 2])
+        with c1:
+            st.text_input("Nazwa kategorii", key=f"{k}_name")
+            st.selectbox("Rodzaj", list(repo.CATEGORY_KINDS), key=f"{k}_kind")
+            st.number_input("Kolejnosc", value=100, step=10, key=f"{k}_order")
+            st.button("Dodaj kategorie", type="primary", key=f"{k}_add", on_click=_add_category_from_form,
+                      args=(engine, k, groups_list))
+            msg = st.session_state.pop(f"{k}_msg", None)
+            if msg:
+                (st.error if msg[0] == "error" else st.success)(msg[1])
+        with c2:
+            group_select(groups_list, key=f"{k}_grp")
 
 
 def show_flash() -> None:
@@ -1029,9 +1060,8 @@ def _pick_category(state_key: str, name: str) -> None:
 def _add_category(engine, key: str, state_key: str) -> None:
     """Callback: dodaje kategorie przed przebiegiem strony, wiec okno dialogowe sie nie zamyka."""
     name = (st.session_state.get(f"{key}_ncn") or "").strip()
-    group = (st.session_state.get(f"{key}_ncg_new") or "").strip() or st.session_state.get(f"{key}_ncg")
-    if group == GROUP_SAME_AS_NAME:
-        group = None
+    cats = repo.list_categories(engine)
+    group = resolve_group(st.session_state.get(f"{key}_ncg_q"), sorted(cats.category_group.unique()))
     kind = st.session_state.get(f"{key}_nck")
     try:
         repo.add_category(engine, name=name, category_group=(group or "").strip() or name, kind=kind)
@@ -1039,7 +1069,9 @@ def _add_category(engine, key: str, state_key: str) -> None:
         st.session_state[f"{key}_ncmsg"] = ("error", str(exc))
         return
     st.session_state[state_key] = name
-    st.session_state[f"{key}_ncmsg"] = ("ok", f"Dodano i wybrano kategorie '{name}'.")
+    st.session_state[f"{key}_ncmsg"] = ("ok", f"Dodano i wybrano kategorie '{name}' (grupa: {group or name}).")
+    st.session_state[f"{key}_ncn"] = ""
+    st.session_state[f"{key}_ncg_q"] = ""
 
 
 def category_picker(engine, key: str, current: str | None = None, default_kind: str = "wydatek") -> str | None:
@@ -1095,11 +1127,10 @@ def category_picker(engine, key: str, current: str | None = None, default_kind: 
         st.markdown("**Dodaj kategorie**")
         groups_list = sorted(cats.category_group.unique())
         st.text_input("Nazwa nowej kategorii", key=f"{key}_ncn")
-        c1, c2 = st.columns(2)
-        group_select(c1, groups_list, key=f"{key}_ncg")
         kinds = list(repo.CATEGORY_KINDS)
-        c2.selectbox("Rodzaj", kinds, index=kinds.index(default_kind) if default_kind in kinds else 0,
+        st.selectbox("Rodzaj", kinds, index=kinds.index(default_kind) if default_kind in kinds else 0,
                      key=f"{key}_nck")
+        group_select(groups_list, key=f"{key}_ncg")
         st.button("Dodaj i wybierz", key=f"{key}_ncadd", on_click=_add_category,
                   args=(engine, key, state_key))
         msg = st.session_state.pop(f"{key}_ncmsg", None)
