@@ -1023,6 +1023,10 @@ def page_grouped():
     )
     s2.write("")
     s2.toggle("Malejaco", key="grp_sort_desc", on_change=_save_grouped_settings, args=(engine,))
+    st.caption(
+        "Sortowanie kliknieciem naglowka kolumny dziala tylko do najblizszego odswiezenia (Streamlit je wtedy "
+        "resetuje). Trwale sortowanie ustawiasz polami powyzej, np. Suma bez 'Malejaco' = najwieksze wydatki na gorze."
+    )
 
     data = apply_period(df, period)
     if search:
