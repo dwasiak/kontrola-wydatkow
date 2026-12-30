@@ -865,7 +865,11 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
             ):
                 continue
             rendered.update({f"{branch_key}#g", f"{branch_key}#r"})
-            tab_groups, tab_rules = st.tabs(["Grupy transakcji", "Reguly"])
+            if category == UNCATEGORIZED:
+                # Transakcje bez kategorii nie maja regul, wiec nie ma tu zakladki "Reguly".
+                tab_groups, tab_rules = st.container(), None
+            else:
+                tab_groups, tab_rules = st.tabs(["Grupy transakcji", "Reguly"])
             with tab_groups:
                 selection = st.dataframe(
                     styled(groups[key_cols + TREE_VIEW_COLUMNS], ["Suma"], currency),
@@ -883,6 +887,8 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
                     group = groups.iloc[rows[0]]
                     ids = tuple(sorted(int(t) for t in group.transaction_ids))
                     candidates.append((f"{branch_key}#g", ids, "group", (category, group)))
+            if tab_rules is None:
+                continue
             with tab_rules:
                 rules = category_rules(engine, part, category)
                 if rules.empty:
