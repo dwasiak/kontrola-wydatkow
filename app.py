@@ -725,14 +725,45 @@ def _save_grouped_settings(engine) -> None:
             "full_text": bool(st.session_state.get("grp_full")),
             "only_uncategorized": bool(st.session_state.get("grp_uncat")),
             "category_tree": bool(st.session_state.get("grp_tree")),
-            "sort_by": st.session_state.get("grp_sort", SORT_DEFAULT),
-            "sort_desc": bool(st.session_state.get("grp_sort_desc", True)),
+            "sort_by": st.session_state.get("grp_sort", SORT_INITIAL[0]),
+            "sort_desc": bool(st.session_state.get("grp_sort_desc", SORT_INITIAL[1])),
+            "sort_v": SORT_SETTINGS_VERSION,
         },
     )
 
 
 SORT_DEFAULT = "Kwota (najwieksze)"
-SORT_BASE_OPTIONS = [SORT_DEFAULT, "Suma", "Liczba", "Pierwsza", "Ostatnia", "Bez kategorii"]
+SORT_BASE_OPTIONS = [SORT_DEFAULT, "Suma", "Liczba", "Pierwsza", "Ostatnia", "Reguly", "Kategorie",
+                     "Bez kategorii", "Kategoria", "Grupa kategorii"]
+# Domyslnie: Suma rosnaco = najwieksze wydatki na gorze. Wersja ustawien wymusza nowy domyslny
+# wybor takze u kogos, kto ma zapisany stary domyslny ("Kwota (najwieksze)").
+SORT_INITIAL = ("Suma", False)
+SORT_SETTINGS_VERSION = 2
+# Pierwsze klikniecie naglowka: kolumny, ktore od razu sortujemy malejaco.
+SORT_DESC_FIRST = {"Liczba", "Pierwsza", "Ostatnia", "Reguly", "Kategorie", "Bez kategorii"}
+
+
+def header_sort(selection, table_id: str) -> None:
+    """Sortowanie kliknieciem naglowka, zapamietywane przez aplikacje.
+
+    Tabele maja wlaczone zaznaczanie kolumny: klikniecie naglowka zaznacza kolumne, a aplikacja
+    sortuje wedlug niej i zapisuje wybor (ponowne klikniecie tej samej kolumny odwraca kierunek).
+    Zwykle sortowanie Streamlit znika po kazdej zmianie danych, np. po przypisaniu transakcji.
+    """
+    cols = list(selection.selection.get("columns", [])) if selection else []
+    col = cols[0] if cols else None
+    seen = st.session_state.setdefault("header_sort_seen", {})
+    if seen.get(table_id) == col:
+        return
+    seen[table_id] = col
+    if col is None:
+        return
+    if col == st.session_state.get("grp_sort"):
+        desc = not st.session_state.get("grp_sort_desc", False)
+    else:
+        desc = col in SORT_DESC_FIRST
+    st.session_state["grp_sort_pending"] = (col, desc)
+    st.rerun()
 
 
 def sort_groups(groups: pd.DataFrame, by: str, desc: bool) -> pd.DataFrame:
@@ -814,8 +845,8 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
     )
     candidates = []
     rendered: set[str] = set()
-    sort_by = st.session_state.get("grp_sort", SORT_DEFAULT)
-    sort_desc = bool(st.session_state.get("grp_sort_desc", True))
+    sort_by = st.session_state.get("grp_sort", SORT_INITIAL[0])
+    sort_desc = bool(st.session_state.get("grp_sort_desc", SORT_INITIAL[1]))
     for cat_group, items in tree:
         tx_count = sum(len(part) for _, part, _ in items)
         total = sum(part.amount.sum() for _, part, _ in items)
@@ -842,10 +873,11 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
                     use_container_width=True,
                     height=min(400, 38 + 35 * len(groups)),
                     on_select="rerun",
-                    selection_mode="single-row",
+                    selection_mode=["single-row", "single-column"],
                     key=table_key(f"tree_tbl_{cat_group}_{category}"),
                     column_config=GROUP_COLUMN_CONFIG,
                 )
+                header_sort(selection, f"tree_tbl_{cat_group}_{category}")
                 rows = selection.selection.rows if selection else []
                 if rows:
                     group = groups.iloc[rows[0]]
@@ -975,8 +1007,12 @@ def page_grouped():
     st.session_state.setdefault("grp_full", bool(saved.get("full_text", False)))
     st.session_state.setdefault("grp_uncat", bool(saved.get("only_uncategorized", True)))
     st.session_state.setdefault("grp_tree", bool(saved.get("category_tree", False)))
-    st.session_state.setdefault("grp_sort", saved.get("sort_by", SORT_DEFAULT))
-    st.session_state.setdefault("grp_sort_desc", bool(saved.get("sort_desc", True)))
+    current_sort = saved.get("sort_v") == SORT_SETTINGS_VERSION
+    st.session_state.setdefault("grp_sort", saved.get("sort_by") if current_sort else SORT_INITIAL[0])
+    st.session_state.setdefault("grp_sort_desc", bool(saved.get("sort_desc")) if current_sort else SORT_INITIAL[1])
+    if pending := st.session_state.pop("grp_sort_pending", None):
+        st.session_state["grp_sort"], st.session_state["grp_sort_desc"] = pending
+        _save_grouped_settings(engine)
 
     c1, c2, c3 = st.columns([3, 2, 2])
     fields = c1.multiselect(
@@ -1014,7 +1050,7 @@ def page_grouped():
         return
     sort_options = SORT_BASE_OPTIONS + [GROUP_FIELDS[f][2] for f in fields]
     if st.session_state["grp_sort"] not in sort_options:
-        st.session_state["grp_sort"] = SORT_DEFAULT
+        st.session_state["grp_sort"] = SORT_INITIAL[0]
     s1, s2, _ = st.columns([2, 1, 3])
     s1.selectbox(
         "Sortuj grupy wg", sort_options, key="grp_sort", on_change=_save_grouped_settings, args=(engine,),
@@ -1024,8 +1060,8 @@ def page_grouped():
     s2.write("")
     s2.toggle("Malejaco", key="grp_sort_desc", on_change=_save_grouped_settings, args=(engine,))
     st.caption(
-        "Sortowanie kliknieciem naglowka kolumny dziala tylko do najblizszego odswiezenia (Streamlit je wtedy "
-        "resetuje). Trwale sortowanie ustawiasz polami powyzej, np. Suma bez 'Malejaco' = najwieksze wydatki na gorze."
+        "Kliknij naglowek kolumny w tabeli grup, aby posortowac (ponowne klikniecie odwraca kierunek). "
+        "Sortowanie jest zapamietywane. Suma bez 'Malejaco' = najwieksze wydatki na gorze."
     )
 
     data = apply_period(df, period)
@@ -1058,10 +1094,11 @@ def page_grouped():
         use_container_width=True,
         height=520,
         on_select="rerun",
-        selection_mode="single-row",
+        selection_mode=["single-row", "single-column"],
         key=table_key("grp_table"),
         column_config=GROUP_COLUMN_CONFIG,
     )
+    header_sort(selection, "grp_table")
     rows = selection.selection.rows if selection else []
     if not rows:
         st.session_state.pop("dialog_opened_for", None)
