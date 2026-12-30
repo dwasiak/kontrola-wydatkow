@@ -725,8 +725,54 @@ def _save_grouped_settings(engine) -> None:
             "full_text": bool(st.session_state.get("grp_full")),
             "only_uncategorized": bool(st.session_state.get("grp_uncat")),
             "category_tree": bool(st.session_state.get("grp_tree")),
+            "sort_by": st.session_state.get("grp_sort", SORT_DEFAULT),
+            "sort_desc": bool(st.session_state.get("grp_sort_desc", True)),
         },
     )
+
+
+SORT_DEFAULT = "Kwota (najwieksze)"
+SORT_BASE_OPTIONS = [SORT_DEFAULT, "Suma", "Liczba", "Pierwsza", "Ostatnia", "Bez kategorii"]
+
+
+def sort_groups(groups: pd.DataFrame, by: str, desc: bool) -> pd.DataFrame:
+    """Sortowanie grup po stronie aplikacji, wiec przetrwa odswiezenie po zapisaniu reguly."""
+    if groups.empty or (by != SORT_DEFAULT and by not in groups.columns):
+        return groups
+    if by == SORT_DEFAULT:
+        key = groups.Suma.abs()
+    elif groups[by].dtype == object:
+        key = groups[by].fillna("").astype(str).str.casefold()
+    else:
+        key = groups[by]
+    order = key.sort_values(ascending=not desc, kind="stable", na_position="last").index
+    return groups.loc[order].reset_index(drop=True)
+
+
+TREE_OPEN_KEY = "grouped.tree_open"
+
+
+def _tree_open(engine) -> set[str]:
+    if "tree_open" not in st.session_state:
+        st.session_state["tree_open"] = set(repo.get_setting(engine, TREE_OPEN_KEY, []) or [])
+    return st.session_state["tree_open"]
+
+
+def _toggle_tree_node(engine, node: str) -> None:
+    opened = _tree_open(engine)
+    opened.symmetric_difference_update({node})
+    repo.set_setting(engine, TREE_OPEN_KEY, sorted(opened))
+
+
+def tree_header(engine, node: str, label: str, level: int) -> bool:
+    """Naglowek galezi drzewa: strzalka + opis z liczbami. Stan rozwiniecia jest trzymany przez
+    aplikacje (session_state + baza), wiec nie gubi sie, gdy zmienia sie liczby w naglowku."""
+    opened = node in _tree_open(engine)
+    cols = st.columns([1] * (level + 1) + [30 - level])
+    cols[level].button("▾" if opened else "▸", key=f"tree_btn_{node}", on_click=_toggle_tree_node,
+                       args=(engine, node), help="Zwin" if opened else "Rozwin")
+    cols[-1].markdown(label)
+    return opened
 
 
 TREE_VIEW_COLUMNS = ["Suma", "Liczba", "Pierwsza", "Ostatnia", "Reguly", "Bez kategorii"]
@@ -756,26 +802,6 @@ def build_category_tree(data: pd.DataFrame, fields: list[str], full_text: bool, 
     return [(cg, sorted(items, key=lambda it: -abs(it[1].amount.sum()))) for cg, items in ordered]
 
 
-def _keep_expander_state() -> None:
-    """Pusty callback: dzieki niemu Streamlit zapamietuje stan rozwiniecia w session_state."""
-
-
-def stable_expander(label: str, key: str):
-    """Rozwijany panel, ktory nie zwija sie, gdy zmieni sie jego etykieta (np. sumy po nowej regule).
-
-    Streamlit rozpoznaje panel po etykiecie, wiec zmiana liczb w naglowku go zwijala.
-    Nowsze wersje (z parametrem key) zapamietuja stan po kluczu; w starszych etykieta
-    zawiera tylko stala nazwe, a liczby sa pokazane w srodku.
-    """
-    try:
-        return st.expander(label, key=key, on_change=_keep_expander_state)
-    except TypeError:
-        name = label.split(" · ")[0]
-        box = st.expander(name)
-        box.caption(label.replace(name + " · ", "", 1))
-        return box
-
-
 def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency: str) -> None:
     key_cols = [GROUP_FIELDS[f][2] for f in fields]
     tree = build_category_tree(data, fields, st.session_state["grp_full"], st.session_state["grp_uncat"])
@@ -783,75 +809,79 @@ def render_category_tree(engine, data: pd.DataFrame, fields: list[str], currency
         st.info("Brak grup do pokazania.")
         return
     st.caption(
-        "Rozwin grupe kategorii, a potem zaznacz kategorie, aby zobaczyc jej grupy transakcji i reguly. "
+        "Rozwin grupe kategorii strzalka ▸, a potem kategorie, aby zobaczyc jej grupy transakcji i reguly. "
         "Kliknij pole na poczatku wiersza, aby otworzyc okno grupy albo reguly."
     )
     candidates = []
     rendered: set[str] = set()
+    sort_by = st.session_state.get("grp_sort", SORT_DEFAULT)
+    sort_desc = bool(st.session_state.get("grp_sort_desc", True))
     for cat_group, items in tree:
         tx_count = sum(len(part) for _, part, _ in items)
         total = sum(part.amount.sum() for _, part, _ in items)
-        with stable_expander(
-            f"**{cat_group}** · {len(items)} kat. · {tx_count} transakcji · {money(total, currency)}",
-            f"tree_exp_{cat_group}",
-        ):
-            for category, part, groups in items:
-                branch_key = f"tree_open_{cat_group}_{category}"
-                opened = st.checkbox(
-                    f"{category} · {len(groups)} grup · {len(part)} transakcji · {money(part.amount.sum(), currency)}",
-                    key=branch_key,
+        group_open = tree_header(
+            engine, f"g::{cat_group}",
+            f"**{cat_group}** · {len(items)} kat. · {tx_count} transakcji · **{money(total, currency)}**", 0,
+        )
+        if not group_open:
+            continue
+        for category, part, groups in items:
+            groups = sort_groups(groups, sort_by, sort_desc)
+            branch_key = f"tree_open_{cat_group}_{category}"
+            if not tree_header(
+                engine, f"c::{cat_group}::{category}",
+                f"{category} · {len(groups)} grup · {len(part)} transakcji · **{money(part.amount.sum(), currency)}**", 1,
+            ):
+                continue
+            rendered.update({f"{branch_key}#g", f"{branch_key}#r"})
+            tab_groups, tab_rules = st.tabs(["Grupy transakcji", "Reguly"])
+            with tab_groups:
+                selection = st.dataframe(
+                    styled(groups[key_cols + TREE_VIEW_COLUMNS], ["Suma"], currency),
+                    hide_index=True,
+                    use_container_width=True,
+                    height=min(400, 38 + 35 * len(groups)),
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    key=table_key(f"tree_tbl_{cat_group}_{category}"),
+                    column_config=GROUP_COLUMN_CONFIG,
                 )
-                if not opened:
+                rows = selection.selection.rows if selection else []
+                if rows:
+                    group = groups.iloc[rows[0]]
+                    ids = tuple(sorted(int(t) for t in group.transaction_ids))
+                    candidates.append((f"{branch_key}#g", ids, "group", (category, group)))
+            with tab_rules:
+                rules = category_rules(engine, part, category)
+                if rules.empty:
+                    st.caption("Zadna regula nie kategoryzuje transakcji tej kategorii i zadna jej nie przypisuje.")
                     continue
-                rendered.update({f"{branch_key}#g", f"{branch_key}#r"})
-                tab_groups, tab_rules = st.tabs(["Grupy transakcji", "Reguly"])
-                with tab_groups:
-                    selection = st.dataframe(
-                        styled(groups[key_cols + TREE_VIEW_COLUMNS], ["Suma"], currency),
-                        hide_index=True,
-                        use_container_width=True,
-                        height=min(400, 38 + 35 * len(groups)),
-                        on_select="rerun",
-                        selection_mode="single-row",
-                        key=table_key(f"tree_tbl_{cat_group}_{category}"),
-                        column_config=GROUP_COLUMN_CONFIG,
-                    )
-                    rows = selection.selection.rows if selection else []
-                    if rows:
-                        group = groups.iloc[rows[0]]
-                        ids = tuple(sorted(int(t) for t in group.transaction_ids))
-                        candidates.append((f"{branch_key}#g", ids, "group", (category, group)))
-                with tab_rules:
-                    rules = category_rules(engine, part, category)
-                    if rules.empty:
-                        st.caption("Zadna regula nie kategoryzuje transakcji tej kategorii i zadna jej nie przypisuje.")
-                        continue
-                    st.caption(
-                        "Reguly, ktore skategoryzowaly transakcje tej kategorii, oraz reguly przypisujace te "
-                        "kategorie. Kliknij pole na poczatku wiersza, aby edytowac lub usunac regule."
-                    )
-                    rule_sel = st.dataframe(
-                        rules,
-                        hide_index=True,
-                        use_container_width=True,
-                        height=min(400, 38 + 35 * len(rules)),
-                        on_select="rerun",
-                        selection_mode="single-row",
-                        key=table_key(f"tree_rules_{cat_group}_{category}"),
-                        column_config={
-                            "Aktywna": st.column_config.CheckboxColumn("Aktywna"),
-                            "W tej kategorii": st.column_config.NumberColumn(
-                                "W tej kategorii", help="Transakcje tej kategorii skategoryzowane ta regula (w wybranym okresie)"
-                            ),
-                            "Wszystkie": st.column_config.NumberColumn(
-                                "Wszystkie", help="Wszystkie transakcje skategoryzowane ta regula"
-                            ),
-                        },
-                    )
-                    rule_rows = rule_sel.selection.rows if rule_sel else []
-                    if rule_rows:
-                        rid = int(rules.iloc[rule_rows[0]].ID)
-                        candidates.append((f"{branch_key}#r", ("rule", rid), "rule", rid))
+                st.caption(
+                    "Reguly, ktore skategoryzowaly transakcje tej kategorii, oraz reguly przypisujace te "
+                    "kategorie. Kliknij pole na poczatku wiersza, aby edytowac lub usunac regule."
+                )
+                rule_sel = st.dataframe(
+                    rules,
+                    hide_index=True,
+                    use_container_width=True,
+                    height=min(400, 38 + 35 * len(rules)),
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    key=table_key(f"tree_rules_{cat_group}_{category}"),
+                    column_config={
+                        "Aktywna": st.column_config.CheckboxColumn("Aktywna"),
+                        "W tej kategorii": st.column_config.NumberColumn(
+                            "W tej kategorii", help="Transakcje tej kategorii skategoryzowane ta regula (w wybranym okresie)"
+                        ),
+                        "Wszystkie": st.column_config.NumberColumn(
+                            "Wszystkie", help="Wszystkie transakcje skategoryzowane ta regula"
+                        ),
+                    },
+                )
+                rule_rows = rule_sel.selection.rows if rule_sel else []
+                if rule_rows:
+                    rid = int(rules.iloc[rule_rows[0]].ID)
+                    candidates.append((f"{branch_key}#r", ("rule", rid), "rule", rid))
     # Kazda tabela pamieta swoje zaznaczenie, wiec moze byc kilka zaznaczonych wierszy naraz.
     # Aktywne jest to zaznaczenie, ktore zmienilo sie od poprzedniego przebiegu strony.
     # Zaznaczenia tabel zwinietych galezi sa zachowywane, zeby po ich ponownym rozwinieciu
@@ -945,6 +975,8 @@ def page_grouped():
     st.session_state.setdefault("grp_full", bool(saved.get("full_text", False)))
     st.session_state.setdefault("grp_uncat", bool(saved.get("only_uncategorized", True)))
     st.session_state.setdefault("grp_tree", bool(saved.get("category_tree", False)))
+    st.session_state.setdefault("grp_sort", saved.get("sort_by", SORT_DEFAULT))
+    st.session_state.setdefault("grp_sort_desc", bool(saved.get("sort_desc", True)))
 
     c1, c2, c3 = st.columns([3, 2, 2])
     fields = c1.multiselect(
@@ -980,6 +1012,17 @@ def page_grouped():
     if not fields:
         st.warning("Wybierz co najmniej jedno pole grupowania.")
         return
+    sort_options = SORT_BASE_OPTIONS + [GROUP_FIELDS[f][2] for f in fields]
+    if st.session_state["grp_sort"] not in sort_options:
+        st.session_state["grp_sort"] = SORT_DEFAULT
+    s1, s2, _ = st.columns([2, 1, 3])
+    s1.selectbox(
+        "Sortuj grupy wg", sort_options, key="grp_sort", on_change=_save_grouped_settings, args=(engine,),
+        help="Sortowanie jest zapamietywane i zostaje po odswiezeniu (np. po zapisaniu reguly). "
+        "'Kwota (najwieksze)' = wedlug wartosci bezwzglednej sumy.",
+    )
+    s2.write("")
+    s2.toggle("Malejaco", key="grp_sort_desc", on_change=_save_grouped_settings, args=(engine,))
 
     data = apply_period(df, period)
     if search:
@@ -992,6 +1035,7 @@ def page_grouped():
         render_category_tree(engine, data, fields, currency)
         return
     groups = group_transactions(data, fields, full_text=st.session_state["grp_full"])
+    groups = sort_groups(groups, st.session_state["grp_sort"], st.session_state["grp_sort_desc"])
     if st.session_state["grp_uncat"]:
         groups = groups[groups["Bez kategorii"] > 0]
     uncategorized_total = int((data.category == UNCATEGORIZED).sum())
